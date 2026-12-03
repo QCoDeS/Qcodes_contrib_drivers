@@ -3262,5 +3262,5 @@ class RigolDHO900(VisaInstrument):
         )
 
     def reset(self) -> None:
-        """Restore the factory default settings (*RST)."""
+        """Restore the factory default settings (``*RST``)."""
         self.write("*RST")
