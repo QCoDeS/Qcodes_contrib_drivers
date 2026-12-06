@@ -91,6 +91,20 @@ def test_trace_of_a_channel_that_is_off(dho):
         dho.ch2.trace()
 
 
+@pytest.mark.parametrize("reply", [
+    "1,0,1000,1,1E-6,-5E-4,0,1.5625E-04,-16063",  # nine fields
+    "1,0,1000,1,1E-6,-5E-4,0,1.5625E-04,-16063,",  # an empty field
+    "1,0,1000,1,1E-6,-5E-4,0,1.5625E-04,-16063,inf",
+    "1,0,-1000,1,1E-6,-5E-4,0,1.5625E-04,-16063,32768",  # a negative number of points
+])
+def test_a_corrupted_preamble_is_refused(dho, monkeypatch, reply):
+    ask = RigolDHO900.ask
+    monkeypatch.setattr(RigolDHO900, "ask", lambda self, cmd: reply
+                        if cmd == ":WAVeform:PREamble?" else ask(self, cmd))
+    with pytest.raises(RuntimeError, match="unexpected preamble"):
+        dho.ch1.trace()
+
+
 def test_block_reads_turn_the_termination_character_off(dho, monkeypatch):
     states = []
     query = pyvisa.resources.MessageBasedResource.query_binary_values

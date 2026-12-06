@@ -760,7 +760,8 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
             yincrement, yorigin and yreference.
 
         Raises:
-            RuntimeError: If the preamble does not have ten fields.
+            RuntimeError: If the preamble is not ten finite numbers, the number of
+                points a whole number of 0 or more.
         """
         self.write(f":WAVeform:SOURce {source}")
         self.write(":WAVeform:FORMat WORD")
@@ -777,14 +778,25 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         return self._ask_preamble()
 
     def _ask_preamble(self) -> dict[str, float]:
-        fields = self.ask(":WAVeform:PREamble?").split(",")
-        if len(fields) != 10:
-            raise RuntimeError(f"{self.full_name}: unexpected preamble {fields!r}")
+        reply = self.ask(":WAVeform:PREamble?")
         keys = (
             "format", "type", "points", "count", "xincrement", "xorigin",
             "xreference", "yincrement", "yorigin", "yreference",
         )  # fmt: skip
-        return {key: float(value) for key, value in zip(keys, fields, strict=True)}
+        try:
+            values = [float(field) for field in reply.split(",")]
+        except ValueError:
+            values = []
+        # a point count that is not a whole number of 0 or more is a corrupted reply, as
+        # is a field that is no finite number
+        if (
+            len(values) != len(keys)
+            or not all(math.isfinite(v) for v in values)
+            or values[2] < 0
+            or not values[2].is_integer()
+        ):
+            raise RuntimeError(f"{self.full_name}: unexpected preamble {reply!r}")
+        return dict(zip(keys, values, strict=True))
 
     def _axis_preamble(self) -> dict[str, float]:
         # the preamble of a channel that is off has 0 points, and so has that of a
