@@ -117,7 +117,7 @@ import math
 import re
 import time
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
 
 import numpy as np
 import numpy.typing as npt
@@ -170,6 +170,52 @@ PROBE_RATIOS = (
 #: memory depths (points) the instrument accepts besides "auto"
 MEMORY_DEPTHS = (1e3, 1e4, 1e5, 1e6, 1e7, 2.5e7, 5e7)
 
+#: the names of the measurement items (measure(), measure_statistics())
+MeasurementItem = Literal[
+    "vmax",
+    "vmin",
+    "vpp",
+    "vtop",
+    "vbase",
+    "vamp",
+    "vavg",
+    "vrms",
+    "ac_rms",
+    "period_vrms",
+    "overshoot",
+    "preshoot",
+    "area",
+    "period_area",
+    "period",
+    "frequency",
+    "rise_time",
+    "fall_time",
+    "positive_width",
+    "negative_width",
+    "positive_duty",
+    "negative_duty",
+    "tvmax",
+    "tvmin",
+    "positive_slew_rate",
+    "negative_slew_rate",
+    "vupper",
+    "vmid",
+    "vlower",
+    "variance",
+    "positive_pulses",
+    "negative_pulses",
+    "rising_edges",
+    "falling_edges",
+    "delay_rr",
+    "delay_rf",
+    "delay_fr",
+    "delay_ff",
+    "phase_rr",
+    "phase_rf",
+    "phase_fr",
+    "phase_ff",
+]
+
 #: the measurement items of :MEASure:ITEM? by the names of RigolDHO900.measure
 MEASUREMENT_ITEMS = {
     "vmax": "VMAX",
@@ -215,6 +261,19 @@ MEASUREMENT_ITEMS = {
     "phase_fr": "FRPHase",
     "phase_ff": "FFPHase",
 }
+
+assert get_args(MeasurementItem) == tuple(MEASUREMENT_ITEMS)
+
+#: a source of measure(), measure_statistics() and the waveform reads: the analog channels,
+#: the math channels and the digital channels of the logic analyzer (those an instrument has)
+Source = Literal[
+    "ch1", "ch2", "ch3", "ch4", "math1", "math2", "math3", "math4",
+    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+    "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15",
+]  # fmt: skip
+
+#: the image formats of screenshot()
+ImageFormat = Literal["png", "bmp", "jpg"]
 
 #: the items that take two sources
 TWO_SOURCE_ITEMS = frozenset(
@@ -719,7 +778,7 @@ class RigolDHO900Channel(InstrumentChannel["RigolDHO900"]):
     def _get_trace(self) -> npt.NDArray[np.float64]:
         if not self.is_on():
             raise RuntimeError(f"{self.full_name}: the channel is off; it has no trace")
-        return self.root_instrument.waveform.read(self.source_name)
+        return self.root_instrument.waveform.read(cast("Source", self.short_name))
 
 
 class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
@@ -762,7 +821,7 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         )
         """The time of each trace point relative to the trigger."""
 
-    def preamble(self, source: str = "CHANnel1") -> dict[str, float]:
+    def preamble(self, source: Source = "ch1") -> dict[str, float]:
         """The waveform preamble of a source in the current mode, for the whole record.
 
         Selects the whole record first (:WAVeform:STARt 1, :WAVeform:STOP at its
@@ -770,17 +829,19 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         the record length.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
 
         Returns:
             By key: format, type, points, count, xincrement, xorigin, xreference,
             yincrement, yorigin and yreference.
 
         Raises:
+            ValueError: If the source is unknown.
             RuntimeError: If the preamble is not ten finite numbers, the number of
                 points a whole number of 0 or more.
         """
-        self.write(f":WAVeform:SOURce {source}")
+        keyword = self.root_instrument._source_keyword(source)
+        self.write(f":WAVeform:SOURce {keyword}")
         self.write(":WAVeform:FORMat WORD")
         mode = self.ask(":WAVeform:MODE?").strip()
         running = mode == "MAX" and self.ask(":TRIGger:STATus?").strip() != "STOP"
@@ -822,10 +883,10 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         pre = None
         for channel in self.root_instrument.channels:
             if channel.is_on():
-                pre = self.preamble(channel.source_name)
+                pre = self.preamble(cast("Source", channel.short_name))
                 if pre["points"] > 0:
                     return pre
-        return pre if pre is not None else self.preamble("CHANnel1")
+        return pre if pre is not None else self.preamble("ch1")
 
     def _get_points(self) -> int:
         return int(self._axis_preamble()["points"])
@@ -868,11 +929,11 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
                 "acquisition, which moves the memory of the others: acquire again"
             )
 
-    def read(self, source: str) -> npt.NDArray[np.float64]:
+    def read(self, source: Source) -> npt.NDArray[np.float64]:
         """Read the waveform of a source.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
 
         Returns:
             The samples in V.
@@ -883,18 +944,19 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         return self.read_with_preamble(source)[0]
 
     def read_with_preamble(
-        self, source: str
+        self, source: Source
     ) -> tuple[npt.NDArray[np.float64], dict[str, float]]:
         """Read the waveform of a source, with the preamble of the read.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
 
         Returns:
             The samples in V, and the preamble of the read (see preamble()) for
             their time axis.
 
         Raises:
+            ValueError: If the source is unknown.
             MemoryNotReadableError: If the memory (raw mode) is read while the
                 acquisition runs or waits for the trigger.
             RuntimeError: If the memory of the source is not its own for the channels
@@ -903,6 +965,7 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
                 number of points than requested.
         """
         pre = self.preamble(source)
+        keyword = self.root_instrument._source_keyword(source)
         status = self.ask(":TRIGger:STATus?").strip()
         stopped = status == "STOP"
         if self._needs_stop(pre) and not stopped:
@@ -915,8 +978,8 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
             )
         # raw, or maximum while stopped: the memory
         if stopped and self.ask(":WAVeform:MODE?").strip() in ("RAW", "MAX"):
-            self._check_memory(source)
-        return self._read_points(source, pre), pre
+            self._check_memory(keyword)
+        return self._read_points(keyword, pre), pre
 
     def _read_memory(
         self, source: str, points: int
@@ -3535,9 +3598,9 @@ class RigolDHO900(VisaInstrument):
 
     def measure(
         self,
-        item: str,
-        source: str = "ch1",
-        source2: str | None = None,
+        item: MeasurementItem,
+        source: Source = "ch1",
+        source2: Source | None = None,
         wait: float | None = None,
     ) -> float:
         """One automatic measurement.
@@ -3551,7 +3614,7 @@ class RigolDHO900(VisaInstrument):
 
         Args:
             item: A key of MEASUREMENT_ITEMS, e.g. "vpp", "frequency", "phase_rr".
-            source: "ch1", ..., "math1", ...
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
             source2: The second source of delays and phases.
             wait: Longest wait in s for a valid result; by default
                 measurement_wait.
@@ -3587,13 +3650,16 @@ class RigolDHO900(VisaInstrument):
             time.sleep(0.05)
 
     def measure_statistics(
-        self, item: str, source: str = "ch1", source2: str | None = None
+        self,
+        item: MeasurementItem,
+        source: Source = "ch1",
+        source2: Source | None = None,
     ) -> dict[str, float]:
         """The statistics of a measurement, switching its statistics on first.
 
         Args:
             item: A key of MEASUREMENT_ITEMS.
-            source: "ch1", ..., "math1", ...
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
             source2: The second source of delays and phases.
 
         Returns:
@@ -3614,7 +3680,7 @@ class RigolDHO900(VisaInstrument):
 
     # --- instrument
 
-    def screenshot(self, image_format: str = "png") -> bytes:
+    def screenshot(self, image_format: ImageFormat = "png") -> bytes:
         """The display as an image file.
 
         Args:
