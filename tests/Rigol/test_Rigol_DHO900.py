@@ -266,3 +266,26 @@ def test_through_calibration_corrects_skew_and_gain(dho, monkeypatch):
     h = 1 / (1 + 1j * np.array(freqs) / fc)
     assert result["gain"] == pytest.approx(20 * np.log10(abs(h)), abs=0.01)
     assert result["phase"] == pytest.approx(np.degrees(np.angle(h)), abs=0.1)
+
+
+def test_math_fft_trace(dho):
+    """math1 is the simulation's FFT of CH1: levels in dBV from fft_scale and fft_offset,
+    over the frequency axis of fft_start and fft_stop."""
+    m = dho.math1
+    assert (m.operator(), m.enabled(), m.fft_unit()) == ("fft", True, "db")
+    level = m.fft()
+    frequencies = m.fft_frequencies()
+    assert level.shape == frequencies.shape == (1000,)
+    assert -60 < level.min() < level.max() < -25 and m.fft.unit == "dBV"
+    assert frequencies[1] == pytest.approx(1e4)
+    m.fft_offset(-10.0)
+    assert np.allclose(m.fft(), level + 10.0)
+    assert m.fft_resolution() == 5e3
+
+
+def test_math_fft_refused_when_off_or_not_an_fft(dho):
+    with pytest.raises(RuntimeError, match="not an FFT that is on"):
+        dho.math2.fft()
+    dho.ch1.enabled(False)
+    with pytest.raises(RuntimeError, match="source channel ch1 is off"):
+        dho.math1.fft()
