@@ -99,7 +99,9 @@ Where the instrument deviates from the guide, the driver follows the instrument:
   stop. A tone is shown up to one resolution step above its frequency; the stop
   frequency is limited to 625 MHz (the guide: 1 GHz). The read of an FFT whose source
   channel is off returns an empty block and leaves the readout of every source with 1
-  point until the waveform mode changes; the driver refuses that read.
+  point until the waveform mode changes; the driver refuses that read. In the raw mode,
+  the first read of an FFT after a memory read of a channel returns an empty block as
+  well; the driver changes the mode and back and reads once more.
 
 Besides the instrument's Bode plot (``bode``), the driver measures gain and phase
 from the waveforms (``frequency_response``, after https://github.com/wjakob/rigol):
@@ -147,6 +149,11 @@ class EmptyReadError(RuntimeError):
     """The instrument returned an empty block for a memory read.
 
     The acquisition was not stopped, or a single acquisition did not take place."""
+
+
+class MemoryNotReadableError(RuntimeError):
+    """A memory read (waveform mode raw) refused before the read: the acquisition runs,
+    or a single acquisition waits for the trigger."""
 
 #: a response at or above this value is no reading (the instrument sends 9.9E37)
 _INVALID = 9e37
@@ -888,18 +895,23 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
             their time axis.
 
         Raises:
-            RuntimeError: If the memory (raw mode) is read while the acquisition
-                runs; if the memory of the source is not its own for the channels
+            MemoryNotReadableError: If the memory (raw mode) is read while the
+                acquisition runs or waits for the trigger.
+            RuntimeError: If the memory of the source is not its own for the channels
                 on (memory_channels), or channels were turned on or off since the
                 acquisition; if the source has no samples; if a block has another
                 number of points than requested.
         """
         pre = self.preamble(source)
-        stopped = self.ask(":TRIGger:STATus?").strip() == "STOP"
+        status = self.ask(":TRIGger:STATus?").strip()
+        stopped = status == "STOP"
         if self._needs_stop(pre) and not stopped:
-            raise RuntimeError(
-                f"{self.full_name}: the memory (raw mode) can only be read while the "
-                "acquisition is stopped: call stop() or digitize() first"
+            state = ("armed, waiting for the trigger" if status == "WAIT"
+                     else "acquisition running")
+            raise MemoryNotReadableError(
+                f"{self.full_name}: memory (raw mode) not readable, {state}: read it "
+                "once the acquisition has stopped (stop() or digitize()), or read the "
+                "display (waveform mode normal or maximum)"
             )
         # raw, or maximum while stopped: the memory
         if stopped and self.ask(":WAVeform:MODE?").strip() in ("RAW", "MAX"):
@@ -1254,18 +1266,15 @@ class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
         scale = float(self.ask(f"{self._prefix}:FFT:SCALe?"))
         offset = float(self.ask(f"{self._prefix}:FFT:OFFSet?"))
         self._get_unit()
-        # the display, in every waveform mode: the mode is left as it is
-        self.write(f":WAVeform:SOURce {self.source_name}")
-        self.write(":WAVeform:FORMat WORD")
-        self.write(":WAVeform:STARt 1")
-        self.write(f":WAVeform:STOP {FFT_POINTS}")
-        codes = self.root_instrument.query_block(":WAVeform:DATA?", "H")
+        codes = self._read_codes()
         if len(codes) == 0:
-            # the source was turned off since the query above: another mode and back
-            # restores the readout
-            mode = self.ask(":WAVeform:MODE?").strip()
-            self.write(f":WAVeform:MODE {'NORM' if mode == 'RAW' else 'RAW'}")
-            self.write(f":WAVeform:MODE {mode}")
+            # an empty block: in the raw mode the first read of a math source after a
+            # memory read of a channel (DHO914S), or the source was turned off since the
+            # query above. Another mode and back restores the readout; read once more
+            self._restore_readout()
+            codes = self._read_codes()
+        if len(codes) == 0:
+            self._restore_readout()
             raise RuntimeError(
                 f"{self.full_name}: the FFT has no samples: its source channel "
                 f"{source} is off"
@@ -1278,6 +1287,22 @@ class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
         # as float: the codes are unsigned 16-bit integers
         divisions = (codes.astype(np.float64) - _CODE_CENTER) / _CODES_PER_DIVISION
         return np.asarray(divisions * scale - offset, dtype=np.float64)
+
+
+    def _read_codes(self) -> npt.NDArray[Any]:
+        """The codes of the display, in every waveform mode: the mode is left as it is."""
+        self.write(f":WAVeform:SOURce {self.source_name}")
+        self.write(":WAVeform:FORMat WORD")
+        self.write(":WAVeform:STARt 1")
+        self.write(f":WAVeform:STOP {FFT_POINTS}")
+        return self.root_instrument.query_block(":WAVeform:DATA?", "H")
+
+    def _restore_readout(self) -> None:
+        """Change the waveform mode and set it back, which restores the readout after an
+        empty block (writing the unchanged mode does not)."""
+        mode = self.ask(":WAVeform:MODE?").strip()
+        self.write(f":WAVeform:MODE {'NORM' if mode == 'RAW' else 'RAW'}")
+        self.write(f":WAVeform:MODE {mode}")
 
 
 class RigolDHO900Timebase(InstrumentModule["RigolDHO900"]):
