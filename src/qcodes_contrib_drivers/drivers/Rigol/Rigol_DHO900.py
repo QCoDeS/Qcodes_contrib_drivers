@@ -96,7 +96,7 @@ Where the instrument deviates from the guide, the driver follows the instrument:
   the display: the preamble of a math source contains the time axis and, until the FFT
   scale is written, the scale of the arithmetic operators, so the driver scales the
   codes by the FFT scale and offset and computes the frequency axis from start and
-  stop. A tone is shown up to one resolution step above its frequency; the stop
+  stop. The waveform readout (``waveform.read``) refuses an FFT source. A tone is shown up to one resolution step above its frequency; the stop
   frequency is limited to 625 MHz (the guide: 1 GHz). The read of an FFT whose source
   channel is off returns an empty block and leaves the readout of every source with 1
   point until the waveform mode changes; the driver refuses that read. In the raw mode,
@@ -836,11 +836,24 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
             yincrement, yorigin and yreference.
 
         Raises:
-            ValueError: If the source is unknown.
+            ValueError: If the source is unknown, or a math channel whose operator is
+                FFT (its preamble describes neither the levels nor the frequency
+                axis; read it with mathN.fft()).
             RuntimeError: If the preamble is not ten finite numbers, the number of
                 points a whole number of 0 or more.
         """
         keyword = self.root_instrument._source_keyword(source)
+        if (
+            keyword.startswith("MATH")
+            and self.ask(f":{keyword}:OPERator?").strip() == "FFT"
+        ):
+            # the preamble contains the time axis and, until the FFT scale is
+            # written, the scale of the arithmetic operators; an FFT whose source
+            # channel is off also leaves the readout with 1 point (RigolDHO900Math)
+            raise ValueError(
+                f"{self.full_name}: {source} is an FFT, which the waveform preamble "
+                f"does not describe: read it with {source}.fft()"
+            )
         self.write(f":WAVeform:SOURce {keyword}")
         self.write(":WAVeform:FORMat WORD")
         mode = self.ask(":WAVeform:MODE?").strip()
@@ -934,12 +947,13 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
 
         Args:
             source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
+                A math channel whose operator is FFT is read with mathN.fft().
 
         Returns:
             The samples in V.
 
         Raises:
-            RuntimeError: As read_with_preamble().
+            ValueError, RuntimeError: As read_with_preamble().
         """
         return self.read_with_preamble(source)[0]
 
@@ -950,13 +964,15 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
 
         Args:
             source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
+                A math channel whose operator is FFT is read with mathN.fft().
 
         Returns:
             The samples in V, and the preamble of the read (see preamble()) for
             their time axis.
 
         Raises:
-            ValueError: If the source is unknown.
+            ValueError: If the source is unknown, or a math channel whose operator is
+                FFT.
             MemoryNotReadableError: If the memory (raw mode) is read while the
                 acquisition runs or waits for the trigger.
             RuntimeError: If the memory of the source is not its own for the channels
@@ -1229,7 +1245,7 @@ class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
             "enabled",
             label=f"Math {number} on",
             get_cmd=f"{prefix}:DISPlay?",
-            set_cmd=f"{prefix}:DISPlay {{}}",
+            set_cmd=self._set_enabled,
             val_mapping=_ON_OFF,
         )
         """Whether the math channel is on. Turning on an FFT turns its source channel
@@ -1295,6 +1311,12 @@ class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
         # written in between
         if changed and self.ask(f"{self._prefix}:DISPlay?").strip() == "1":
             time.sleep(self.root_instrument.fft_unit_settling)
+
+    def _set_enabled(self, value: str) -> None:
+        self.write(f"{self._prefix}:DISPlay {value}")
+        # turning on an FFT turns its source channel on, which reconfigures the
+        # acquisition; digitize() allows for it
+        self.parent._channels_changed = time.monotonic()
 
     def _get_resolution(self) -> float:
         return fft_resolution_of(self.ask(f"{self._prefix}:WINDow:TITLe?"))
