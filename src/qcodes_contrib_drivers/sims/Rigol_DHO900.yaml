@@ -6,6 +6,9 @@
 # pyvisa-sim responses are text, so the block consists of printable bytes (low byte
 # 'A', the sine in the high byte).
 # The trigger status is always STOP, so that raw reads and digitize() complete.
+# MATH1 is an FFT of CH1 that is on, the other math channels are off. The window
+# titles are fixed: MATH1's states a resolution of 5 kHz, the others none, whatever
+# their operator. A math read returns the same block as the channels.
 spec: "1.1"
 
 devices:
@@ -170,6 +173,14 @@ devices:
         r: '#9000002000AAABABACADADAEAEAFAGAGAHAHAIAJAJAKAKALALAMANANAOAOAPAPAQAQARARASASASATATAUAUAUAVAVAVAWAWAWAXAXAXAXAYAYAYAYAYAYAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAYAYAYAYAYAYAXAXAXAXAWAWAWAVAVAVAUAUAUATATASASASARARAQAQAPAPAOAOANANAMALALAKAKAJAJAIAHAHAGAGAFAEAEADADACABABAAA@A@A?A>A>A=A=A<A;A;A:A:A9A8A8A7A7A6A6A5A4A4A3A3A2A2A1A1A0A0A/A/A/A.A.A-A-A-A,A,A,A+A+A+A*A*A*A*A)A)A)A)A)A)A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A)A)A)A)A)A)A*A*A*A*A+A+A+A,A,A,A-A-A-A.A.A/A/A/A0A0A1A1A2A2A3A3A4A4A5A6A6A7A7A8A8A9A:A:A;A;A<A=A=A>A>A?A@A@AAABABACADADAEAEAFAGAGAHAHAIAJAJAKAKALALAMANANAOAOAPAPAQAQARARASASASATATAUAUAUAVAVAVAWAWAWAXAXAXAXAYAYAYAYAYAYAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAYAYAYAYAYAYAXAXAXAXAWAWAWAVAVAVAUAUAUATATASASASARARAQAQAPAPAOAOANANAMALALAKAKAJAJAIAHAHAGAGAFAEAEADADACABABAAA@A@A?A>A>A=A=A<A;A;A:A:A9A8A8A7A7A6A6A5A4A4A3A3A2A2A1A1A0A0A/A/A/A.A.A-A-A-A,A,A,A+A+A+A*A*A*A*A)A)A)A)A)A)A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A)A)A)A)A)A)A*A*A*A*A+A+A+A,A,A,A-A-A-A.A.A/A/A/A0A0A1A1A2A2A3A3A4A4A5A6A6A7A7A8A8A9A:A:A;A;A<A=A=A>A>A?A@A@AAABABACADADAEAEAFAGAGAHAHAIAJAJAKAKALALAMANANAOAOAPAPAQAQARARASASASATATAUAUAUAVAVAVAWAWAWAXAXAXAXAYAYAYAYAYAYAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAYAYAYAYAYAYAXAXAXAXAWAWAWAVAVAVAUAUAUATATASASASARARAQAQAPAPAOAOANANAMALALAKAKAJAJAIAHAHAGAGAFAEAEADADACABABAAA@A@A?A>A>A=A=A<A;A;A:A:A9A8A8A7A7A6A6A5A4A4A3A3A2A2A1A1A0A0A/A/A/A.A.A-A-A-A,A,A,A+A+A+A*A*A*A*A)A)A)A)A)A)A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A)A)A)A)A)A)A*A*A*A*A+A+A+A,A,A,A-A-A-A.A.A/A/A/A0A0A1A1A2A2A3A3A4A4A5A6A6A7A7A8A8A9A:A:A;A;A<A=A=A>A>A?A@A@AAABABACADADAEAEAFAGAGAHAHAIAJAJAKAKALALAMANANAOAOAPAPAQAQARARASASASATATAUAUAUAVAVAVAWAWAWAXAXAXAXAYAYAYAYAYAYAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAZAYAYAYAYAYAYAXAXAXAXAWAWAWAVAVAVAUAUAUATATASASASARARAQAQAPAPAOAOANANAMALALAKAKAJAJAIAHAHAGAGAFAEAEADADACABABAAA@A@A?A>A>A=A=A<A;A;A:A:A9A8A8A7A7A6A6A5A4A4A3A3A2A2A1A1A0A0A/A/A/A.A.A-A-A-A,A,A,A+A+A+A*A*A*A*A)A)A)A)A)A)A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A(A)A)A)A)A)A)A*A*A*A*A+A+A+A,A,A,A-A-A-A.A.A/A/A/A0A0A1A1A2A2A3A3A4A4A5A6A6A7A7A8A8A9A:A:A;A;A<A=A=A>A>A?A@A@'
       - q: ':WAVeform:PREamble?'
         r: '1,0,1000,1,1.000000E-6,-5.000000E-4,0.000000,1.5625E-04,-16063,32768'
+      - q: ':MATH1:WINDow:TITLe?'
+        r: 'Math1     FFT(CH1)     Sa:625MSa/s     Center:5MHz     Span:10MHz     RBW:5kHz'
+      - q: ':MATH2:WINDow:TITLe?'
+        r: 'Math2     CH1+CH1     Scale:500mV     Sa:625MSa/s'
+      - q: ':MATH3:WINDow:TITLe?'
+        r: 'Math3     CH1+CH1     Scale:500mV     Sa:625MSa/s'
+      - q: ':MATH4:WINDow:TITLe?'
+        r: 'Math4     CH1+CH1     Scale:500mV     Sa:625MSa/s'
       - q: ':SYSTem:SETup?'
         r: '#9000000010SIMSETUP01'
     properties:
@@ -537,6 +548,258 @@ devices:
           r: "{}"
         setter:
           q: ':CHANnel4:LABel:SHOW {}'
+      math1_display:
+        default: '1'
+        getter:
+          q: ':MATH1:DISPlay?'
+          r: "{}"
+        setter:
+          q: ':MATH1:DISPlay {}'
+      math1_operator:
+        default: 'FFT'
+        getter:
+          q: ':MATH1:OPERator?'
+          r: "{}"
+        setter:
+          q: ':MATH1:OPERator {}'
+      math1_fft_source:
+        default: 'CHAN1'
+        getter:
+          q: ':MATH1:FFT:SOURce?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:SOURce {}'
+      math1_fft_window:
+        default: 'HANN'
+        getter:
+          q: ':MATH1:FFT:WINDow?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:WINDow {}'
+      math1_fft_unit:
+        default: 'DB'
+        getter:
+          q: ':MATH1:FFT:UNIT?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:UNIT {}'
+      math1_fft_scale:
+        default: '2.000000E+1'
+        getter:
+          q: ':MATH1:FFT:SCALe?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:SCALe {}'
+      math1_fft_offset:
+        default: '0.000000'
+        getter:
+          q: ':MATH1:FFT:OFFSet?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:OFFSet {}'
+      math1_fft_start:
+        default: '0.000000'
+        getter:
+          q: ':MATH1:FFT:FREQuency:STARt?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:FREQuency:STARt {}'
+      math1_fft_end:
+        default: '1.000000E+7'
+        getter:
+          q: ':MATH1:FFT:FREQuency:END?'
+          r: "{}"
+        setter:
+          q: ':MATH1:FFT:FREQuency:END {}'
+      math2_display:
+        default: '0'
+        getter:
+          q: ':MATH2:DISPlay?'
+          r: "{}"
+        setter:
+          q: ':MATH2:DISPlay {}'
+      math2_operator:
+        default: 'ADD'
+        getter:
+          q: ':MATH2:OPERator?'
+          r: "{}"
+        setter:
+          q: ':MATH2:OPERator {}'
+      math2_fft_source:
+        default: 'CHAN1'
+        getter:
+          q: ':MATH2:FFT:SOURce?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:SOURce {}'
+      math2_fft_window:
+        default: 'HANN'
+        getter:
+          q: ':MATH2:FFT:WINDow?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:WINDow {}'
+      math2_fft_unit:
+        default: 'DB'
+        getter:
+          q: ':MATH2:FFT:UNIT?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:UNIT {}'
+      math2_fft_scale:
+        default: '2.000000E+1'
+        getter:
+          q: ':MATH2:FFT:SCALe?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:SCALe {}'
+      math2_fft_offset:
+        default: '0.000000'
+        getter:
+          q: ':MATH2:FFT:OFFSet?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:OFFSet {}'
+      math2_fft_start:
+        default: '0.000000'
+        getter:
+          q: ':MATH2:FFT:FREQuency:STARt?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:FREQuency:STARt {}'
+      math2_fft_end:
+        default: '1.000000E+7'
+        getter:
+          q: ':MATH2:FFT:FREQuency:END?'
+          r: "{}"
+        setter:
+          q: ':MATH2:FFT:FREQuency:END {}'
+      math3_display:
+        default: '0'
+        getter:
+          q: ':MATH3:DISPlay?'
+          r: "{}"
+        setter:
+          q: ':MATH3:DISPlay {}'
+      math3_operator:
+        default: 'ADD'
+        getter:
+          q: ':MATH3:OPERator?'
+          r: "{}"
+        setter:
+          q: ':MATH3:OPERator {}'
+      math3_fft_source:
+        default: 'CHAN1'
+        getter:
+          q: ':MATH3:FFT:SOURce?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:SOURce {}'
+      math3_fft_window:
+        default: 'HANN'
+        getter:
+          q: ':MATH3:FFT:WINDow?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:WINDow {}'
+      math3_fft_unit:
+        default: 'DB'
+        getter:
+          q: ':MATH3:FFT:UNIT?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:UNIT {}'
+      math3_fft_scale:
+        default: '2.000000E+1'
+        getter:
+          q: ':MATH3:FFT:SCALe?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:SCALe {}'
+      math3_fft_offset:
+        default: '0.000000'
+        getter:
+          q: ':MATH3:FFT:OFFSet?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:OFFSet {}'
+      math3_fft_start:
+        default: '0.000000'
+        getter:
+          q: ':MATH3:FFT:FREQuency:STARt?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:FREQuency:STARt {}'
+      math3_fft_end:
+        default: '1.000000E+7'
+        getter:
+          q: ':MATH3:FFT:FREQuency:END?'
+          r: "{}"
+        setter:
+          q: ':MATH3:FFT:FREQuency:END {}'
+      math4_display:
+        default: '0'
+        getter:
+          q: ':MATH4:DISPlay?'
+          r: "{}"
+        setter:
+          q: ':MATH4:DISPlay {}'
+      math4_operator:
+        default: 'ADD'
+        getter:
+          q: ':MATH4:OPERator?'
+          r: "{}"
+        setter:
+          q: ':MATH4:OPERator {}'
+      math4_fft_source:
+        default: 'CHAN1'
+        getter:
+          q: ':MATH4:FFT:SOURce?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:SOURce {}'
+      math4_fft_window:
+        default: 'HANN'
+        getter:
+          q: ':MATH4:FFT:WINDow?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:WINDow {}'
+      math4_fft_unit:
+        default: 'DB'
+        getter:
+          q: ':MATH4:FFT:UNIT?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:UNIT {}'
+      math4_fft_scale:
+        default: '2.000000E+1'
+        getter:
+          q: ':MATH4:FFT:SCALe?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:SCALe {}'
+      math4_fft_offset:
+        default: '0.000000'
+        getter:
+          q: ':MATH4:FFT:OFFSet?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:OFFSet {}'
+      math4_fft_start:
+        default: '0.000000'
+        getter:
+          q: ':MATH4:FFT:FREQuency:STARt?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:FREQuency:STARt {}'
+      math4_fft_end:
+        default: '1.000000E+7'
+        getter:
+          q: ':MATH4:FFT:FREQuency:END?'
+          r: "{}"
+        setter:
+          q: ':MATH4:FFT:FREQuency:END {}'
       wav_mode:
         default: 'NORM'
         getter:

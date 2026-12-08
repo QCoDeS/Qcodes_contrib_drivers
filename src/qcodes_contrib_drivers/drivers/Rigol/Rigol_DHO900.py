@@ -92,6 +92,17 @@ Where the instrument deviates from the guide, the driver follows the instrument:
   leaves the input and output channels AC-coupled. Start, stop, points and
   amplitude out of range are clipped without an error (:class:`RigolDHO900Bode`).
 
+- The FFT of a math channel (:class:`RigolDHO900Math`) is read as the 1000 points of
+  the display: the preamble of a math source contains the time axis and, until the FFT
+  scale is written, the scale of the arithmetic operators, so the driver scales the
+  codes by the FFT scale and offset and computes the frequency axis from start and
+  stop. The waveform readout (``waveform.read``) refuses an FFT source. A tone is shown up to one resolution step above its frequency; the stop
+  frequency is limited to 625 MHz (the guide: 1 GHz). The read of an FFT whose source
+  channel is off returns an empty block and leaves the readout of every source with 1
+  point until the waveform mode changes; the driver refuses that read. In the raw mode,
+  the first read of an FFT after a memory read of a channel returns an empty block as
+  well; the driver changes the mode and back and reads once more.
+
 Besides the instrument's Bode plot (``bode``), the driver measures gain and phase
 from the waveforms (``frequency_response``, after https://github.com/wjakob/rigol):
 a least-squares sine fit at the generator frequency to the input and output traces
@@ -103,9 +114,10 @@ its floor with an open output channel was -75 dB to -119 dB, against -51 dB to
 from __future__ import annotations
 
 import math
+import re
 import time
 from functools import wraps
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_args
 
 import numpy as np
 import numpy.typing as npt
@@ -138,6 +150,11 @@ class EmptyReadError(RuntimeError):
 
     The acquisition was not stopped, or a single acquisition did not take place."""
 
+
+class MemoryNotReadableError(RuntimeError):
+    """A memory read (waveform mode raw) refused before the read: the acquisition runs,
+    or a single acquisition waits for the trigger."""
+
 #: a response at or above this value is no reading (the instrument sends 9.9E37)
 _INVALID = 9e37
 
@@ -152,6 +169,52 @@ PROBE_RATIOS = (
 
 #: memory depths (points) the instrument accepts besides "auto"
 MEMORY_DEPTHS = (1e3, 1e4, 1e5, 1e6, 1e7, 2.5e7, 5e7)
+
+#: the names of the measurement items (measure(), measure_statistics())
+MeasurementItem = Literal[
+    "vmax",
+    "vmin",
+    "vpp",
+    "vtop",
+    "vbase",
+    "vamp",
+    "vavg",
+    "vrms",
+    "ac_rms",
+    "period_vrms",
+    "overshoot",
+    "preshoot",
+    "area",
+    "period_area",
+    "period",
+    "frequency",
+    "rise_time",
+    "fall_time",
+    "positive_width",
+    "negative_width",
+    "positive_duty",
+    "negative_duty",
+    "tvmax",
+    "tvmin",
+    "positive_slew_rate",
+    "negative_slew_rate",
+    "vupper",
+    "vmid",
+    "vlower",
+    "variance",
+    "positive_pulses",
+    "negative_pulses",
+    "rising_edges",
+    "falling_edges",
+    "delay_rr",
+    "delay_rf",
+    "delay_fr",
+    "delay_ff",
+    "phase_rr",
+    "phase_rf",
+    "phase_fr",
+    "phase_ff",
+]
 
 #: the measurement items of :MEASure:ITEM? by the names of RigolDHO900.measure
 MEASUREMENT_ITEMS = {
@@ -198,6 +261,19 @@ MEASUREMENT_ITEMS = {
     "phase_fr": "FRPHase",
     "phase_ff": "FFPHase",
 }
+
+assert get_args(MeasurementItem) == tuple(MEASUREMENT_ITEMS)
+
+#: a source of measure(), measure_statistics() and the waveform reads: the analog channels,
+#: the math channels and the digital channels of the logic analyzer (those an instrument has)
+Source = Literal[
+    "ch1", "ch2", "ch3", "ch4", "math1", "math2", "math3", "math4",
+    "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7",
+    "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15",
+]  # fmt: skip
+
+#: the image formats of screenshot()
+ImageFormat = Literal["png", "bmp", "jpg"]
 
 #: the items that take two sources
 TWO_SOURCE_ITEMS = frozenset(
@@ -702,7 +778,7 @@ class RigolDHO900Channel(InstrumentChannel["RigolDHO900"]):
     def _get_trace(self) -> npt.NDArray[np.float64]:
         if not self.is_on():
             raise RuntimeError(f"{self.full_name}: the channel is off; it has no trace")
-        return self.root_instrument.waveform.read(self.source_name)
+        return self.root_instrument.waveform.read(cast("Source", self.short_name))
 
 
 class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
@@ -745,7 +821,7 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         )
         """The time of each trace point relative to the trigger."""
 
-    def preamble(self, source: str = "CHANnel1") -> dict[str, float]:
+    def preamble(self, source: Source = "ch1") -> dict[str, float]:
         """The waveform preamble of a source in the current mode, for the whole record.
 
         Selects the whole record first (:WAVeform:STARt 1, :WAVeform:STOP at its
@@ -753,16 +829,32 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         the record length.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
 
         Returns:
             By key: format, type, points, count, xincrement, xorigin, xreference,
             yincrement, yorigin and yreference.
 
         Raises:
-            RuntimeError: If the preamble does not have ten fields.
+            ValueError: If the source is unknown, or a math channel whose operator is
+                FFT (its preamble describes neither the levels nor the frequency
+                axis; read it with mathN.fft()).
+            RuntimeError: If the preamble is not ten finite numbers, the number of
+                points a whole number of 0 or more.
         """
-        self.write(f":WAVeform:SOURce {source}")
+        keyword = self.root_instrument._source_keyword(source)
+        if (
+            keyword.startswith("MATH")
+            and self.ask(f":{keyword}:OPERator?").strip() == "FFT"
+        ):
+            # the preamble contains the time axis and, until the FFT scale is
+            # written, the scale of the arithmetic operators; an FFT whose source
+            # channel is off also leaves the readout with 1 point (RigolDHO900Math)
+            raise ValueError(
+                f"{self.full_name}: {source} is an FFT, which the waveform preamble "
+                f"does not describe: read it with {source}.fft()"
+            )
+        self.write(f":WAVeform:SOURce {keyword}")
         self.write(":WAVeform:FORMat WORD")
         mode = self.ask(":WAVeform:MODE?").strip()
         running = mode == "MAX" and self.ask(":TRIGger:STATus?").strip() != "STOP"
@@ -777,14 +869,25 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         return self._ask_preamble()
 
     def _ask_preamble(self) -> dict[str, float]:
-        fields = self.ask(":WAVeform:PREamble?").split(",")
-        if len(fields) != 10:
-            raise RuntimeError(f"{self.full_name}: unexpected preamble {fields!r}")
+        reply = self.ask(":WAVeform:PREamble?")
         keys = (
             "format", "type", "points", "count", "xincrement", "xorigin",
             "xreference", "yincrement", "yorigin", "yreference",
         )  # fmt: skip
-        return {key: float(value) for key, value in zip(keys, fields, strict=True)}
+        try:
+            values = [float(field) for field in reply.split(",")]
+        except ValueError:
+            values = []
+        # a point count that is not a whole number of 0 or more is a corrupted reply, as
+        # is a field that is no finite number
+        if (
+            len(values) != len(keys)
+            or not all(math.isfinite(v) for v in values)
+            or values[2] < 0
+            or not values[2].is_integer()
+        ):
+            raise RuntimeError(f"{self.full_name}: unexpected preamble {reply!r}")
+        return dict(zip(keys, values, strict=True))
 
     def _axis_preamble(self) -> dict[str, float]:
         # the preamble of a channel that is off has 0 points, and so has that of a
@@ -793,10 +896,10 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
         pre = None
         for channel in self.root_instrument.channels:
             if channel.is_on():
-                pre = self.preamble(channel.source_name)
+                pre = self.preamble(cast("Source", channel.short_name))
                 if pre["points"] > 0:
                     return pre
-        return pre if pre is not None else self.preamble("CHANnel1")
+        return pre if pre is not None else self.preamble("ch1")
 
     def _get_points(self) -> int:
         return int(self._axis_preamble()["points"])
@@ -839,50 +942,60 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
                 "acquisition, which moves the memory of the others: acquire again"
             )
 
-    def read(self, source: str) -> npt.NDArray[np.float64]:
+    def read(self, source: Source) -> npt.NDArray[np.float64]:
         """Read the waveform of a source.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
+                A math channel whose operator is FFT is read with mathN.fft().
 
         Returns:
             The samples in V.
 
         Raises:
-            RuntimeError: As read_with_preamble().
+            ValueError, RuntimeError: As read_with_preamble().
         """
         return self.read_with_preamble(source)[0]
 
     def read_with_preamble(
-        self, source: str
+        self, source: Source
     ) -> tuple[npt.NDArray[np.float64], dict[str, float]]:
         """Read the waveform of a source, with the preamble of the read.
 
         Args:
-            source: Waveform source as in :WAVeform:SOURce, e.g. "CHANnel1".
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
+                A math channel whose operator is FFT is read with mathN.fft().
 
         Returns:
             The samples in V, and the preamble of the read (see preamble()) for
             their time axis.
 
         Raises:
-            RuntimeError: If the memory (raw mode) is read while the acquisition
-                runs; if the memory of the source is not its own for the channels
+            ValueError: If the source is unknown, or a math channel whose operator is
+                FFT.
+            MemoryNotReadableError: If the memory (raw mode) is read while the
+                acquisition runs or waits for the trigger.
+            RuntimeError: If the memory of the source is not its own for the channels
                 on (memory_channels), or channels were turned on or off since the
                 acquisition; if the source has no samples; if a block has another
                 number of points than requested.
         """
         pre = self.preamble(source)
-        stopped = self.ask(":TRIGger:STATus?").strip() == "STOP"
+        keyword = self.root_instrument._source_keyword(source)
+        status = self.ask(":TRIGger:STATus?").strip()
+        stopped = status == "STOP"
         if self._needs_stop(pre) and not stopped:
-            raise RuntimeError(
-                f"{self.full_name}: the memory (raw mode) can only be read while the "
-                "acquisition is stopped: call stop() or digitize() first"
+            state = ("armed, waiting for the trigger" if status == "WAIT"
+                     else "acquisition running")
+            raise MemoryNotReadableError(
+                f"{self.full_name}: memory (raw mode) not readable, {state}: read it "
+                "once the acquisition has stopped (stop() or digitize()), or read the "
+                "display (waveform mode normal or maximum)"
             )
         # raw, or maximum while stopped: the memory
         if stopped and self.ask(":WAVeform:MODE?").strip() in ("RAW", "MAX"):
-            self._check_memory(source)
-        return self._read_points(source, pre), pre
+            self._check_memory(keyword)
+        return self._read_points(keyword, pre), pre
 
     def _read_memory(
         self, source: str, points: int
@@ -931,6 +1044,350 @@ class RigolDHO900Waveform(InstrumentModule["RigolDHO900"]):
             raw[first:last] = block
         volts = (raw - pre["yorigin"] - pre["yreference"]) * pre["yincrement"]
         return np.asarray(volts, dtype=np.float64)
+
+
+#: the math operators (:MATH<n>:OPERator) by name; the instrument returns the short form
+MATH_OPERATORS = {
+    "add": "ADD", "subtract": "SUBT", "multiply": "MULT", "divide": "DIV",
+    "and": "AND", "or": "OR", "xor": "XOR", "not": "NOT", "fft": "FFT",
+    "integrate": "INTG", "differentiate": "DIFF", "sqrt": "SQRT", "lg": "LG",
+    "ln": "LN", "exp": "EXP", "abs": "ABS", "low_pass": "LPAS", "high_pass": "HPAS",
+    "band_pass": "BPAS", "band_stop": "BST", "axb": "AXB",
+}  # fmt: skip
+
+#: the FFT window functions by name (blackman: Blackman-Harris)
+FFT_WINDOWS = {
+    "rectangle": "RECT", "blackman": "BLAC", "hanning": "HANN", "hamming": "HAMM",
+    "flattop": "FLAT", "triangle": "TRI",
+}  # fmt: skip
+
+#: the highest FFT stop frequency in Hz (the guide: 1 GHz; DHO914S: 625 MHz, clipped)
+FFT_MAX_FREQUENCY = 625e6
+
+#: the points of an FFT trace: those of the display
+FFT_POINTS = 1000
+
+#: the code of the screen centre and the codes per vertical division of a WORD read
+_CODE_CENTER = 32768
+_CODES_PER_DIVISION = 7500
+
+_SI_PREFIXES = {"": 1.0, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9}
+
+
+def fft_resolution_of(title: str) -> float:
+    """The resolution (RBW) in Hz in the title of a math window.
+
+    Args:
+        title: The response of :MATH<n>:WINDow:TITLe?, e.g. "Math1 FFT(CH2)
+            Sa:625MSa/s Center:500kHz Span:1MHz RBW:5kHz".
+
+    Returns:
+        The resolution in Hz; NaN when the title states none (an operator other
+        than FFT).
+    """
+    found = re.search(r"RBW:\s*([0-9.]+)\s*([mkMG]?)Hz", title)
+    if found is None:
+        return math.nan
+    return float(found.group(1)) * _SI_PREFIXES[found.group(2)]
+
+
+class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
+    """A math channel (MATH1 to MATH4): the operator, and the settings and the trace of
+    the FFT.
+
+    The FFT trace (fft) is the spectrum on the display: FFT_POINTS points from the start
+    to the stop frequency, in dBV (unit "db", of the rms value) or V rms (unit "vrms"),
+    as fft_unit selects, at the probe tip (it follows the source channel's probe ratio).
+    It can be read in every waveform mode, while the acquisition runs and while it is
+    stopped; the instrument computes it from the record of the source channel, with the
+    resolution fft_resolution.
+
+    Deviations of the instrument (DHO914S, firmware 00.01.04):
+
+    - The waveform preamble of a math source contains the time axis of the channels (x
+      increment span / 1000 * 1e-9, the x origin of the time base) and, until the FFT
+      scale or unit is written, the vertical scale of the arithmetic operators
+      (:MATH<n>:SCALe). The driver scales the samples by fft_scale and fft_offset and
+      computes the frequency axis from fft_start and fft_stop.
+    - The samples are those of the display, clipped at 4.37 divisions above and below
+      the centre (the codes 0 and 65535): set fft_scale and fft_offset so that the
+      spectrum lies on the screen.
+    - A tone is shown up to one resolution step above its frequency: 100.001 kHz at
+      102.54 kHz (resolution 5 kHz), 100.23 kHz (2 kHz), 100.70 kHz (1 kHz), 100.04 kHz
+      (100 Hz). Its level agrees with the rms value of the channel within 0.3 dB.
+    - The stop frequency is limited to 625 MHz (the guide: 1 GHz) and clipped to the
+      start frequency + 10 Hz without an error; the driver reads both back.
+    - Turning on a math channel whose operator is FFT turns its source channel on;
+      writing the source does not. With the source channel turned off afterwards, the
+      trace has no samples.
+    - A math channel that is off, or not an FFT, returns 1000 samples without meaning;
+      the driver refuses the read.
+    - A change of the unit sets the scale and, while the math channel is on, 0.2 s to
+      0.5 s later the scale and the offset again, over a value written in between; the
+      driver waits for it (RigolDHO900.fft_unit_settling).
+    - The read of an FFT whose source channel is off returns an empty block, after which
+      the readout of every source, the channels included, has 1 point in the normal
+      mode (:WAVeform:STARt and :STOP are rejected, -200) until the waveform mode is
+      changed; writing the same mode does not restore it. The driver refuses the read
+      while the source is off, and changes the mode and back after an empty block.
+    """
+
+    def __init__(
+        self,
+        parent: RigolDHO900,
+        name: str,
+        number: int,
+        **kwargs: Unpack[InstrumentBaseKWArgs],
+    ) -> None:
+        super().__init__(parent, name, **kwargs)
+        self.number = number
+        prefix = f":MATH{number}"
+        self._prefix = prefix
+        # the instrument returns CHAN1 (the guide: CHANnel1) and accepts both forms
+        sources = {f"ch{n}": f"CHAN{n}" for n in range(1, parent.n_channels + 1)}
+
+        # declared in the order in which they can be set back: the unit before scale
+        # and offset (a change of the unit sets both), the start before the stop (the
+        # stop is clipped to the start + 10 Hz), enabled last (it turns the source
+        # channel on)
+
+        self.operator: Parameter = self.add_parameter(
+            "operator",
+            label=f"Math {number} operator",
+            get_cmd=f"{prefix}:OPERator?",
+            set_cmd=f"{prefix}:OPERator {{}}",
+            val_mapping=MATH_OPERATORS,
+        )
+        """The operation: "fft", or an arithmetic, logic, function or filter operator
+        (MATH_OPERATORS), whose sources and settings the driver does not cover."""
+
+        self.fft_source: Parameter = self.add_parameter(
+            "fft_source",
+            label=f"Math {number} FFT source",
+            get_cmd=f"{prefix}:FFT:SOURce?",
+            set_cmd=f"{prefix}:FFT:SOURce {{}}",
+            val_mapping=sources,
+        )
+        """The channel whose record the FFT transforms."""
+
+        self.fft_window: Parameter = self.add_parameter(
+            "fft_window",
+            label=f"Math {number} FFT window",
+            get_cmd=f"{prefix}:FFT:WINDow?",
+            set_cmd=f"{prefix}:FFT:WINDow {{}}",
+            val_mapping=FFT_WINDOWS,
+        )
+        """The window function (FFT_WINDOWS; blackman is Blackman-Harris)."""
+
+        self.fft_unit: Parameter = self.add_parameter(
+            "fft_unit",
+            label=f"Math {number} FFT unit",
+            get_cmd=self._get_unit,
+            set_cmd=self._set_unit,
+            val_mapping={"db": "DB", "vrms": "VRMS"},
+        )
+        """The unit of the trace: "db", dBV of the rms value; "vrms", V rms. A change
+        sets fft_scale and fft_offset to fit the spectrum; while the math channel is
+        on, 0.2 s to 0.5 s later, which the set waits for (fft_unit_settling of the
+        instrument)."""
+
+        self.fft_scale: Parameter = self.add_parameter(
+            "fft_scale",
+            label=f"Math {number} FFT scale",
+            get_cmd=f"{prefix}:FFT:SCALe?",
+            set_cmd=f"{prefix}:FFT:SCALe {{:.6e}}",
+            get_parser=float,
+            vals=Numbers(1e-9, 1e9),
+        )
+        """The vertical scale per division, in dB or V rms (fft_unit)."""
+
+        self.fft_offset: Parameter = self.add_parameter(
+            "fft_offset",
+            label=f"Math {number} FFT offset",
+            get_cmd=f"{prefix}:FFT:OFFSet?",
+            set_cmd=f"{prefix}:FFT:OFFSet {{:.6e}}",
+            get_parser=float,
+            vals=Numbers(-1e9, 1e9),
+        )
+        """The vertical offset, in dB or V rms (fft_unit): the level at the centre of
+        the screen is -fft_offset."""
+
+        self.fft_start: Parameter = self.add_parameter(
+            "fft_start",
+            parameter_class=_ReadBackParameter,
+            label=f"Math {number} FFT start",
+            unit="Hz",
+            get_cmd=f"{prefix}:FFT:FREQuency:STARt?",
+            set_cmd=lambda value: parent._write_checked(
+                f"{prefix}:FFT:FREQuency:STARt", value, self.fft_start
+            ),
+            get_parser=float,
+            vals=Numbers(0, FFT_MAX_FREQUENCY - 10),
+        )
+        """The frequency at the left edge of the display, below the stop frequency."""
+
+        self.fft_stop: Parameter = self.add_parameter(
+            "fft_stop",
+            parameter_class=_ReadBackParameter,
+            label=f"Math {number} FFT stop",
+            unit="Hz",
+            get_cmd=f"{prefix}:FFT:FREQuency:END?",
+            set_cmd=lambda value: parent._write_checked(
+                f"{prefix}:FFT:FREQuency:END", value, self.fft_stop
+            ),
+            get_parser=float,
+            vals=Numbers(10, FFT_MAX_FREQUENCY),
+        )
+        """The frequency at the right edge of the display, at least the start
+        frequency + 10 Hz (a lower stop is clipped to that, logged as a warning)."""
+
+        self.enabled: Parameter = self.add_parameter(
+            "enabled",
+            label=f"Math {number} on",
+            get_cmd=f"{prefix}:DISPlay?",
+            set_cmd=self._set_enabled,
+            val_mapping=_ON_OFF,
+        )
+        """Whether the math channel is on. Turning on an FFT turns its source channel
+        on."""
+
+        self.fft_resolution: Parameter = self.add_parameter(
+            "fft_resolution",
+            label=f"Math {number} FFT resolution",
+            unit="Hz",
+            get_cmd=self._get_resolution,
+            snapshot_get=False,
+        )
+        """The resolution (RBW) the instrument states in the math window, 1 / (10
+        divisions x time scale) and the same for every math channel (DHO914S: 5 kHz at
+        20 us/div). The frequency step of the spectrum the instrument computes is close
+        to it at fast time bases and smaller at slow ones (1.25 kHz at 50 us/div, where
+        it states 2 kHz). NaN when the operator is not FFT."""
+
+        self.fft_frequencies: Parameter = self.add_parameter(
+            "fft_frequencies",
+            label="Frequency",
+            unit="Hz",
+            get_cmd=self._get_frequencies,
+            vals=Arrays(shape=(FFT_POINTS,)),
+            snapshot_value=False,
+        )
+        """The frequency of each point of the FFT trace: from the start frequency in
+        steps of (stop - start) / FFT_POINTS."""
+
+        self.fft: ParameterWithSetpoints = self.add_parameter(
+            "fft",
+            label=f"Math {number} FFT",
+            unit="dBV",
+            get_cmd=self._get_fft,
+            setpoints=(self.fft_frequencies,),
+            vals=Arrays(shape=(FFT_POINTS,)),
+            parameter_class=ParameterWithSetpoints,
+            snapshot_value=False,
+        )
+        """The spectrum on the display, in dBV or V rms (fft_unit; the unit of this
+        parameter follows it at each read). Raises RuntimeError when the math channel
+        is off or its operator is not FFT, and when its source channel is off."""
+
+    @property
+    def source_name(self) -> str:
+        """The math channel as a source in SCPI commands."""
+        return f"MATH{self.number}"
+
+    def _follow_unit(self, keyword: str) -> None:
+        self.fft.unit = "V" if keyword == "VRMS" else "dBV"
+
+    def _get_unit(self) -> str:
+        keyword = self.ask(f"{self._prefix}:FFT:UNIT?").strip()
+        self._follow_unit(keyword)
+        return keyword
+
+    def _set_unit(self, keyword: str) -> None:
+        changed = self.ask(f"{self._prefix}:FFT:UNIT?").strip() != keyword
+        self.write(f"{self._prefix}:FFT:UNIT {keyword}")
+        self._follow_unit(keyword)
+        # while the math channel is on, the instrument sets scale and offset to fit the
+        # spectrum 0.2 s to 0.5 s after a change of the unit, over a scale or offset
+        # written in between
+        if changed and self.ask(f"{self._prefix}:DISPlay?").strip() == "1":
+            time.sleep(self.root_instrument.fft_unit_settling)
+
+    def _set_enabled(self, value: str) -> None:
+        self.write(f"{self._prefix}:DISPlay {value}")
+        # turning on an FFT turns its source channel on, which reconfigures the
+        # acquisition; digitize() allows for it
+        self.parent._channels_changed = time.monotonic()
+
+    def _get_resolution(self) -> float:
+        return fft_resolution_of(self.ask(f"{self._prefix}:WINDow:TITLe?"))
+
+    def is_fft(self) -> bool:
+        """Whether the math channel is on with the operator FFT (queried)."""
+        return (
+            self.ask(f"{self._prefix}:DISPlay?").strip() == "1"
+            and self.ask(f"{self._prefix}:OPERator?").strip() == "FFT"
+        )
+
+    def _get_frequencies(self) -> npt.NDArray[np.float64]:
+        start = float(self.ask(f"{self._prefix}:FFT:FREQuency:STARt?"))
+        stop = float(self.ask(f"{self._prefix}:FFT:FREQuency:END?"))
+        steps = np.arange(FFT_POINTS) * (stop - start) / FFT_POINTS
+        return np.asarray(start + steps, dtype=np.float64)
+
+    def _get_fft(self) -> npt.NDArray[np.float64]:
+        if not self.is_fft():
+            raise RuntimeError(
+                f"{self.full_name}: not an FFT that is on; set operator to fft and "
+                "enabled to on"
+            )
+        # an FFT whose source channel is off returns an empty block, after which the
+        # readout of every source has 1 point until the waveform mode changes
+        source = f"ch{self.ask(f'{self._prefix}:FFT:SOURce?').strip()[4:]}"  # CHAN2
+        if self.ask(f":CHANnel{source[2:]}:DISPlay?").strip() != "1":
+            raise RuntimeError(
+                f"{self.full_name}: the FFT has no samples: its source channel "
+                f"{source} is off"
+            )
+        scale = float(self.ask(f"{self._prefix}:FFT:SCALe?"))
+        offset = float(self.ask(f"{self._prefix}:FFT:OFFSet?"))
+        self._get_unit()
+        codes = self._read_codes()
+        if len(codes) == 0:
+            # an empty block: in the raw mode the first read of a math source after a
+            # memory read of a channel (DHO914S), or the source was turned off since the
+            # query above. Another mode and back restores the readout; read once more
+            self._restore_readout()
+            codes = self._read_codes()
+        if len(codes) == 0:
+            self._restore_readout()
+            raise RuntimeError(
+                f"{self.full_name}: the FFT has no samples: its source channel "
+                f"{source} is off"
+            )
+        if len(codes) != FFT_POINTS:
+            raise RuntimeError(
+                f"{self.full_name}: {len(codes)} points received instead of "
+                f"{FFT_POINTS}"
+            )
+        # as float: the codes are unsigned 16-bit integers
+        divisions = (codes.astype(np.float64) - _CODE_CENTER) / _CODES_PER_DIVISION
+        return np.asarray(divisions * scale - offset, dtype=np.float64)
+
+
+    def _read_codes(self) -> npt.NDArray[Any]:
+        """The codes of the display, in every waveform mode: the mode is left as it is."""
+        self.write(f":WAVeform:SOURce {self.source_name}")
+        self.write(":WAVeform:FORMat WORD")
+        self.write(":WAVeform:STARt 1")
+        self.write(f":WAVeform:STOP {FFT_POINTS}")
+        return self.root_instrument.query_block(":WAVeform:DATA?", "H")
+
+    def _restore_readout(self) -> None:
+        """Change the waveform mode and set it back, which restores the readout after an
+        empty block (writing the unchanged mode does not)."""
+        mode = self.ask(":WAVeform:MODE?").strip()
+        self.write(f":WAVeform:MODE {'NORM' if mode == 'RAW' else 'RAW'}")
+        self.write(f":WAVeform:MODE {mode}")
 
 
 class RigolDHO900Timebase(InstrumentModule["RigolDHO900"]):
@@ -2823,6 +3280,16 @@ class RigolDHO900(VisaInstrument):
         )
         """Waveform readout."""
 
+        # before the channels: a restore in declaration order then sets the channels'
+        # on/off states after the math channels, whose FFT turns its source channel on
+        maths = ChannelList(self, "maths", RigolDHO900Math)
+        for n in range(1, 5):
+            math_channel = RigolDHO900Math(self, f"math{n}", n)
+            maths.append(math_channel)
+            self.add_submodule(f"math{n}", math_channel)
+        self.maths = self.add_submodule("maths", maths.to_channel_tuple())
+        """The math channels, also as math1 to math4: the operator and the FFT."""
+
         channels = ChannelList(self, "channels", RigolDHO900Channel)
         for n in range(1, self.n_channels + 1):
             channel = RigolDHO900Channel(self, f"ch{n}", n)
@@ -2975,6 +3442,10 @@ class RigolDHO900(VisaInstrument):
 
     #: s after a channel was turned on or off before digitize() arms an acquisition
     channel_settling = 1.0
+
+    #: s a change of a math channel's FFT unit waits while the math channel is on: the
+    #: instrument sets the FFT scale and offset 0.2 s to 0.5 s after it
+    fft_unit_settling = 1.0
 
     #: s after :SINGle within which a STOP without a preceding arming is taken as the
     #: instrument not yet armed, not as an acquisition that completed before the first
@@ -3149,9 +3620,9 @@ class RigolDHO900(VisaInstrument):
 
     def measure(
         self,
-        item: str,
-        source: str = "ch1",
-        source2: str | None = None,
+        item: MeasurementItem,
+        source: Source = "ch1",
+        source2: Source | None = None,
         wait: float | None = None,
     ) -> float:
         """One automatic measurement.
@@ -3165,7 +3636,7 @@ class RigolDHO900(VisaInstrument):
 
         Args:
             item: A key of MEASUREMENT_ITEMS, e.g. "vpp", "frequency", "phase_rr".
-            source: "ch1", ..., "math1", ...
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
             source2: The second source of delays and phases.
             wait: Longest wait in s for a valid result; by default
                 measurement_wait.
@@ -3201,13 +3672,16 @@ class RigolDHO900(VisaInstrument):
             time.sleep(0.05)
 
     def measure_statistics(
-        self, item: str, source: str = "ch1", source2: str | None = None
+        self,
+        item: MeasurementItem,
+        source: Source = "ch1",
+        source2: Source | None = None,
     ) -> dict[str, float]:
         """The statistics of a measurement, switching its statistics on first.
 
         Args:
             item: A key of MEASUREMENT_ITEMS.
-            source: "ch1", ..., "math1", ...
+            source: "ch1", ..., "math1", ..., "d0", ... (those the instrument has).
             source2: The second source of delays and phases.
 
         Returns:
@@ -3228,7 +3702,7 @@ class RigolDHO900(VisaInstrument):
 
     # --- instrument
 
-    def screenshot(self, image_format: str = "png") -> bytes:
+    def screenshot(self, image_format: ImageFormat = "png") -> bytes:
         """The display as an image file.
 
         Args:
