@@ -1,360 +1,339 @@
-import logging
-from typing import Optional
+"""Settings objects of a Kinesis motor, and DC servo control-loop settings.
 
-from qcodes.utils.validators import Enum, Numbers
+The settings objects are .NET ``GenericMotorCLI.ControlParameters``; the control-loop
+settings are an interface.
 
-from .qcodes_thorlabs_integration import PyDecimalNumbers, ThorlabsObjectWrapper
+Each settings object is read with its ``Get…Params()`` method (a copy),
+modified, and written back with ``Set…Params()`` on every set. Units come
+from the stage's ``advanced_motor_limits``.
+
+Velocities and accelerations of moves, jogs and homing must be above 0: Kinesis
+refuses 0 when it's set, with ``DeviceException`` "Move using invalid velocity
+requested" (Kinesis Simulator, Kinesis 1.14.60), although the help names
+``InvalidVelocityException`` at the move. The minimum velocity may be 0.
+
+The move profile is bounded by ``advanced_motor_limits``' maxima, which are the
+device's own velocity and acceleration when Kinesis didn't load the stage's limits.
+Jogs and homing hold their own values, often above the move profile's (the
+K10CR1's jog velocity 15 °/s against 10 °/s for moves), so they're bounded only by
+limits Kinesis loaded from the stage.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from qcodes.validators import Ints
+
+from ..dotnet_integration import (
+    DotNetObjectModule,
+    DotNetParameter,
+    decimal_numbers_within,
+    positive_decimal_numbers_up_to,
+    to_dotnet_decimal,
+)
+from .kinesis_dotnet import KinesisDotNetDevice
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from .GenericMotorCLI_AdvancedMotor import (
+        AdvancedMotorLimits,
+        GenericAdvancedMotorCLI,
+    )
 
 
-log = logging.getLogger(__name__)
+class IDCPIDParameters(KinesisDotNetDevice):
+    """Control-loop (PID) settings of DC servo motors.
 
+    Not bound yet: ``GetDCPIDParams()``, ``SetDCPIDParams()``, ``RequestDCPIDParams()``.
 
-class IDCPIDParameters:
+    .NET: ``IDCPIDParameters``.
     """
-    IDCPIDParameters interface definition.
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+
+    _dotnet_interface = "IDCPIDParameters"
 
 
-class HomeParameters(ThorlabsObjectWrapper):
+class _DotNetSettingsModule(DotNetObjectModule):
+    """A settings object of the motor.
+
+    It's read with the .NET method ``dotnet_read_method`` (a copy) and written back with
+    ``dotnet_write_method``.
     """
-    Provides an interface for homing parameters of a Thorlabs motion stage.
-    
-    Attributes:
-        direction: Direction to travel to find the home position.
-        limit_switch: Limit switch direction parameter.
-        offset_distance: Home offset distance.
-        velocity: Homing velocity.
-    """    
+
     def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetHomingParams',
-        setter_name: Optional[str] = 'SetHomingParams',
-        length_unit: Optional[str] = None,
-        velocity_unit: Optional[str] = None,
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
+        self,
+        parent: GenericAdvancedMotorCLI,
+        name: str,
+        dotnet_read_method: str,
+        dotnet_write_method: str,
+    ) -> None:
+        super().__init__(
+            parent,
+            name,
+            dotnet_read_object=lambda: getattr(
+                parent.dotnet_handle, dotnet_read_method
+            )(),
+            dotnet_write_object=lambda settings: getattr(
+                parent.dotnet_handle, dotnet_write_method
+            )(settings),
+        )
+        self._limits: AdvancedMotorLimits = parent.advanced_motor_limits
 
-        if hasattr(self.parent, 'advanced_limits'):
-            advanced_limits = self.parent.advanced_limits
 
-            if length_unit is None:
-                length_unit = advanced_limits.length_unit()
-            if velocity_unit is None:
-                velocity_unit =     advanced_limits.velocity_unit()
+class VelocityParameters(_DotNetSettingsModule):
+    """Velocity profile of moves.
 
-        self.add_parameter(
+    .NET: ``VelocityParameters`` (``GetVelocityParams()`` / ``SetVelocityParams()``).
+    """
+
+    def __init__(
+        self, parent: GenericAdvancedMotorCLI, name: str = "velocity_parameters"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(parent, name, "GetVelocityParams", "SetVelocityParams")
+        limits = self._limits
+        self.acceleration: DotNetParameter = self.add_parameter(
+            "acceleration",
+            parameter_class=DotNetParameter,
+            dotnet_property="Acceleration",
+            unit=limits.acceleration_units(),
+            vals=positive_decimal_numbers_up_to(limits.acceleration_maximum()),
+            docstring="Acceleration of moves.",
+        )
+        """Acceleration of moves."""
+        self.max_velocity: DotNetParameter = self.add_parameter(
+            "max_velocity",
+            parameter_class=DotNetParameter,
+            dotnet_property="MaxVelocity",
+            unit=limits.velocity_units(),
+            vals=positive_decimal_numbers_up_to(limits.velocity_maximum()),
+            docstring="Velocity of moves (top of the velocity profile).",
+        )
+        """Velocity of moves (top of the velocity profile)."""
+        self.min_velocity: DotNetParameter = self.add_parameter(
+            "min_velocity",
+            parameter_class=DotNetParameter,
+            dotnet_property="MinVelocity",
+            unit=limits.velocity_units(),
+            vals=decimal_numbers_within(0, limits.velocity_maximum() or 0),
+            docstring="Start velocity of moves.",
+        )
+        """Start velocity of moves."""
+
+
+class JogParameters(_DotNetSettingsModule):
+    """Jog settings, with the velocity profile of jogs.
+
+    .NET: ``JogParameters`` (``GetJogParams()`` / ``SetJogParams()``); the profile
+    is its nested ``VelocityParams``, changed in place and written back with the
+    jog settings.
+    """
+
+    def __init__(
+        self, parent: GenericAdvancedMotorCLI, name: str = "jog_parameters"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(parent, name, "GetJogParams", "SetJogParams")
+        self.jog_mode: DotNetParameter = self.add_parameter(
+            "jog_mode",
+            parameter_class=DotNetParameter,
+            dotnet_property="JogMode",
+            # The .NET enum JogModes defines 1 to 3; the Kinesis C API's MOT_JogModes
+            # names 0 MOT_JogModeUndefined, which the simulated K10CR1 and BSC203
+            # report (Kinesis Simulator, Kinesis 1.14.60).
+            dotnet_undefined_values={"Undefined": 0},
+            docstring="'SingleStep' (one step_size per jog) or a continuous mode; "
+            "'Undefined' (read only) if the device has none set.",
+        )
+        """'SingleStep' (one step_size per jog) or a continuous mode; 'Undefined'
+        (read only) if the device has none set."""
+        self.stop_mode: DotNetParameter = self.add_parameter(
+            "stop_mode",
+            parameter_class=DotNetParameter,
+            dotnet_property="StopMode",
+            docstring="How a jog stops: 'Immediate' or 'Profiled'.",
+        )
+        """How a jog stops: 'Immediate' or 'Profiled'."""
+        self.step_size: DotNetParameter = self.add_parameter(
+            "step_size",
+            parameter_class=DotNetParameter,
+            dotnet_property="StepSize",
+            unit=self._limits.length_units(),
+            docstring="Distance of a single-step jog.",
+        )
+        """Distance of a single-step jog."""
+        limits = self._limits
+        self.max_velocity: DotNetParameter = self.add_parameter(
+            "max_velocity",
+            parameter_class=DotNetParameter,
+            dotnet_read_object=lambda: (
+                parent.dotnet_handle.GetJogParams().VelocityParams
+            ),
+            dotnet_property="MaxVelocity",
+            dotnet_setter=self._jog_velocity_setter(parent, "MaxVelocity"),
+            unit=limits.velocity_units(),
+            vals=positive_decimal_numbers_up_to(parent._stage_maximum("Velocity")),
+            docstring="Velocity of jogs (top of the velocity profile).",
+        )
+        """Velocity of jogs (top of the velocity profile)."""
+        self.acceleration: DotNetParameter = self.add_parameter(
+            "acceleration",
+            parameter_class=DotNetParameter,
+            dotnet_read_object=lambda: (
+                parent.dotnet_handle.GetJogParams().VelocityParams
+            ),
+            dotnet_property="Acceleration",
+            dotnet_setter=self._jog_velocity_setter(parent, "Acceleration"),
+            unit=limits.acceleration_units(),
+            vals=positive_decimal_numbers_up_to(parent._stage_maximum("Acceleration")),
+            docstring="Acceleration of jogs.",
+        )
+        """Acceleration of jogs."""
+
+    @staticmethod
+    def _jog_velocity_setter(
+        parent: GenericAdvancedMotorCLI, member: str
+    ) -> Callable[[Any], None]:
+        """Write ``member`` of the nested ``VelocityParams``, then the jog settings."""
+
+        def write(value: Any) -> None:
+            jog = parent.dotnet_handle.GetJogParams()
+            setattr(jog.VelocityParams, member, to_dotnet_decimal(value))
+            parent.dotnet_handle.SetJogParams(jog)
+
+        return write
+
+
+class HomeParameters(_DotNetSettingsModule):
+    """Homing settings.
+
+    .NET: ``HomeParameters`` (``GetHomingParams()`` / ``SetHomingParams()``).
+    """
+
+    def __init__(
+        self, parent: GenericAdvancedMotorCLI, name: str = "home_parameters"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(parent, name, "GetHomingParams", "SetHomingParams")
+        limits = self._limits
+        self.direction: DotNetParameter = self.add_parameter(
             "direction",
-            get_cmd=lambda: self._get_thorlabs_enum('Direction'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'Direction'),
-            val_mapping={
-                'Clockwise': 1,
-                'CounterClockwise': 2
-            },
+            parameter_class=DotNetParameter,
+            dotnet_property="Direction",
             docstring="Direction to travel to find the home position.",
         )
-
-        self.add_parameter(
+        """Direction to travel to find the home position."""
+        self.limit_switch: DotNetParameter = self.add_parameter(
             "limit_switch",
-            get_cmd=lambda: self._get_thorlabs_enum('LimitSwitch'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'LimitSwitch'),
-            val_mapping={
-                'Ignore': 0,
-                'ClockwiseHard': 1,
-                'CounterClockwiseHard': 4
-            },
-            docstring="Limit switch direction parameter.",
+            parameter_class=DotNetParameter,
+            dotnet_property="LimitSwitch",
+            docstring="Limit switch used for homing.",
         )
-
-        self.add_parameter(
+        """Limit switch used for homing."""
+        self.offset_distance: DotNetParameter = self.add_parameter(
             "offset_distance",
-            get_cmd=lambda: self._get_thorlabs_decimal('OffsetDistance'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'OffsetDistance'),
-            unit=length_unit,
-            docstring="Home offset distance."
+            parameter_class=DotNetParameter,
+            dotnet_property="OffsetDistance",
+            unit=limits.length_units(),
+            docstring="Distance from the limit switch to the home position.",
         )
-
-        self.add_parameter(
+        """Distance from the limit switch to the home position."""
+        self.velocity: DotNetParameter = self.add_parameter(
             "velocity",
-            get_cmd=lambda: self._get_thorlabs_decimal('Velocity'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'Velocity'),
-            unit=velocity_unit,
-            docstring="Homing velocity."
+            parameter_class=DotNetParameter,
+            dotnet_property="Velocity",
+            unit=limits.velocity_units(),
+            vals=positive_decimal_numbers_up_to(parent._stage_maximum("Velocity")),
+            docstring="Homing velocity.",
         )
+        """Homing velocity."""
 
 
-class VelocityParameters(ThorlabsObjectWrapper):
+class LimitSwitchParameters(_DotNetSettingsModule):
+    """Limit switch settings.
+
+    .NET: ``LimitSwitchParameters`` (``GetLimitSwitchParams()`` /
+    ``SetLimitSwitchParams()``).
     """
-    Provides an interface for velocity parameters of a Thorlabs motion stage.
-    
-    Attributes:
-        acceleration: Gets or sets the acceleration.
-        velocity_min: Gets the minimum velocity.
-        velocity_max: Gets the maximum velocity.
-    """
+
     def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetVelocityParams',
-        setter_name: Optional[str] = 'SetVelocityParams',
-        acceleration_unit: Optional[str] = None,
-        acceleration_min = 0,
-        acceleration_max = None,
-        velocity_unit: Optional[str] = None,
-        velocity_max = None,
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        if hasattr(self.parent, 'advanced_limits'):
-            advanced_limits = self.parent.advanced_limits
-
-            if velocity_unit is None:
-                velocity_unit = advanced_limits.velocity_unit()
-            if acceleration_unit is None:
-                acceleration_unit = advanced_limits.acceleration_unit()
-            if acceleration_max is None:
-                acceleration_max = advanced_limits.acceleration_max()
-            if velocity_max is None:
-                velocity_max = advanced_limits.velocity_max()
-
-        self.add_parameter(
-            "acceleration",
-            get_cmd=lambda: self._get_thorlabs_decimal('Acceleration'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'Acceleration'),
-            unit=acceleration_unit,
-            vals=PyDecimalNumbers(acceleration_min, acceleration_max),
-            docstring="Gets or sets the acceleration."
+        self, parent: GenericAdvancedMotorCLI, name: str = "limit_switch_parameters"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(parent, name, "GetLimitSwitchParams", "SetLimitSwitchParams")
+        length_units = self._limits.length_units()
+        self.clockwise_hardware_limit: DotNetParameter = self.add_parameter(
+            "clockwise_hardware_limit",
+            parameter_class=DotNetParameter,
+            dotnet_property="ClockwiseHardwareLimit",
+            docstring="Action of the clockwise hardware limit switch.",
         )
-
-        self.add_parameter(
-            "velocity_min",
-            get_cmd=lambda: self._get_thorlabs_decimal('MinVelocity'),
-            unit=velocity_unit,
-            docstring="Gets the minimum velocity."
+        """Action of the clockwise hardware limit switch."""
+        self.anticlockwise_hardware_limit: DotNetParameter = self.add_parameter(
+            "anticlockwise_hardware_limit",
+            parameter_class=DotNetParameter,
+            dotnet_property="AnticlockwiseHardwareLimit",
+            docstring="Action of the anticlockwise hardware limit switch.",
         )
-
-        self.add_parameter(
-            "velocity_max",
-            get_cmd=lambda: self._get_thorlabs_decimal('MaxVelocity'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'MaxVelocity'),
-            unit=velocity_unit,
-            vals=PyDecimalNumbers(self.velocity_min(), velocity_max),
-            docstring="Gets the maximum velocity."
+        """Action of the anticlockwise hardware limit switch."""
+        self.soft_limit_modes: DotNetParameter = self.add_parameter(
+            "soft_limit_modes",
+            parameter_class=DotNetParameter,
+            dotnet_property="SoftLimitModes",
+            docstring="Action of the software limits.",
         )
+        """Action of the software limits."""
+        self.clockwise_position: DotNetParameter = self.add_parameter(
+            "clockwise_position",
+            parameter_class=DotNetParameter,
+            dotnet_property="ClockwisePosition",
+            unit=length_units,
+            docstring="Clockwise software limit.",
+        )
+        """Clockwise software limit."""
+        self.anticlockwise_position: DotNetParameter = self.add_parameter(
+            "anticlockwise_position",
+            parameter_class=DotNetParameter,
+            dotnet_property="AnticlockwisePosition",
+            unit=length_units,
+            docstring="Anticlockwise software limit.",
+        )
+        """Anticlockwise software limit."""
 
 
-class LimitSwitchParametersBase(ThorlabsObjectWrapper):
+class PowerParameters(_DotNetSettingsModule):
+    """Phase powers of a stepper motor, at rest and while moving.
+
+    In percent of the controller's full power. Too high a value overheats a small
+    motor: for the ZST actuators Thorlabs sets 60 % while moving, at most 80 %
+    (TST001 user guide, 'Phase Powers'); Kinesis' defaults for the ZST6 are 20 % at
+    rest and 60 % while moving.
+
+    .NET: ``PowerParameters`` (``GetPowerParams()`` / ``SetPowerParams()``).
     """
-    Base class for limit switch parameters of a Thorlabs motion stage.
-    
-    Attributes:
-        hard_limit_action_ccw: Action on hitting the counter-clockwise hardware limit.
-        hard_limit_action_cw: Action on hitting the clockwise hardware limit.
-        soft_limit_action: Action on hitting the soft limit.
-    """
+
     def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetLimitSwitchParams',
-        setter_name: Optional[str] = 'SetLimitSwitchParams',
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            "hard_limit_action_ccw",
-            get_cmd=lambda: self._get_thorlabs_enum('AnticlockwiseHardwareLimit'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'AnticlockwiseHardwareLimit'),
-            val_mapping={
-                'Ignore': 1,
-                'Make': 2,
-                'Break': 3,
-                'Home_Make': 4,
-                'Home_Break': 5,
-                'PMD_Index': 6,
-                'Ignore_Swapped': 129,
-                'Make_Swapped': 130,
-                'Break_Swapped': 131,
-                'Home_Make_Swapped': 132,
-                'Home_Break_Swapped': 133
-            },
+        self, parent: GenericAdvancedMotorCLI, name: str = "power_parameters"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(parent, name, "GetPowerParams", "SetPowerParams")
+        self.rest_percentage: DotNetParameter = self.add_parameter(
+            "rest_percentage",
+            parameter_class=DotNetParameter,
+            dotnet_property="RestPercentage",
+            unit="%",
+            vals=Ints(0, 100),
+            docstring="Phase power while the motor stands still, in percent of full "
+            "power. It heats a motor that stands still.",
         )
-
-        self.add_parameter(
-            "hard_limit_action_cw",
-            get_cmd=lambda: self._get_thorlabs_enum('ClockwiseHardwareLimit'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'ClockwiseHardwareLimit'),
-            val_mapping={
-                'Ignore': 1,
-                'Make': 2,
-                'Break': 3,
-                'Home_Make': 4,
-                'Home_Break': 5,
-                'PMD_Index': 6,
-                'Ignore_Swapped': 129,
-                'Make_Swapped': 130,
-                'Break_Swapped': 131,
-                'Home_Make_Swapped': 132,
-                'Home_Break_Swapped': 133
-            },
+        """Phase power at rest, in percent of full power."""
+        self.move_percentage: DotNetParameter = self.add_parameter(
+            "move_percentage",
+            parameter_class=DotNetParameter,
+            dotnet_property="MovePercentage",
+            unit="%",
+            vals=Ints(0, 100),
+            docstring="Phase power while the motor moves, in percent of full power.",
         )
-
-        self.add_parameter(
-            "soft_limit_action",
-            get_cmd=lambda: self._get_thorlabs_enum('SoftLimitModes'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'SoftLimitModes'),
-            val_mapping={
-                'Ignore': 1,
-                'Make': 2,
-                'Break': 3,
-                'Home_Make': 4,
-                'Home_Break': 5,
-                'PMD_Index': 6,
-                'Ignore_Swapped': 129,
-                'Make_Swapped': 130,
-                'Break_Swapped': 131,
-                'Home_Make_Swapped': 132,
-                'Home_Break_Swapped': 133
-            },
-        )
-
-
-class LimitSwitchParameters(LimitSwitchParametersBase):
-    """
-    Provides an interface for limit switch parameters of a Thorlabs motion stage.
-    
-    Attributes:
-        position_ccw: Counter-clockwise limit switch position.
-        position_cw: Clockwise limit switch position.
-    """
-    def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetLimitSwitchParams',
-        setter_name: Optional[str] = 'SetLimitSwitchParams',
-        length_unit: Optional[str] = None,
-        length_min = None,
-        length_max = None,
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        if hasattr(self.parent, 'advanced_limits'):
-            advanced_limits = self.parent.advanced_limits
-
-            if length_unit is None:
-                length_unit = advanced_limits.length_unit()
-            if length_min is None:
-                length_min = advanced_limits.length_min()
-            if length_max is None:
-                length_max = advanced_limits.length_max()
-
-        if length_max > length_min:
-            vals = PyDecimalNumbers(length_min, length_max)
-        else:
-            vals = None
-
-        self.add_parameter(
-            "position_ccw",
-            get_cmd=lambda: self._get_thorlabs_decimal('AnticlockwisePosition'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'AnticlockwisePosition'),
-            unit=length_unit,
-            vals=vals,
-        )
-
-        self.add_parameter(
-            "position_cw",
-            get_cmd=lambda: self._get_thorlabs_decimal('ClockwisePosition'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'ClockwisePosition'),
-            unit=length_unit,
-            vals=vals,
-        )
-
-
-class JogParametersBase(ThorlabsObjectWrapper):
-    """
-    Provides an interface to the common Jog Parameters required to perform a 
-    Jog Operation on a Thorlabs motion stage.
-    
-    Attributes:
-    """
-    def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetJogParams',
-        setter_name: Optional[str] = 'SetJogParams',
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            "jog_mode",
-            get_cmd=lambda: self._get_thorlabs_enum('JogMode'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'JogMode'),
-            val_mapping={
-                'ContinuousHeld': 1,
-                'SingleStep': 2,
-                'ContinuousUnheld': 3
-            },
-            docstring="Jog Mode",
-        )
-
-        self.add_parameter(
-            "stop_mode",
-            get_cmd=lambda: self._get_thorlabs_enum('StopMode'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, 'StopMode'),
-            val_mapping={
-                'Immediate': 1,
-                'Profiled': 2
-            },
-            docstring="Stop Mode",
-        )
-
-
-class JogParameters(JogParametersBase):
-    """
-    Provides an interface to the Jog Parameters (in Real World Units)
-    required to perform a Jog Operation required to perform a 
-    Jog Operation on a Thorlabs motion stage.
-    
-    Attributes:
-    """
-    def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetJogParams',
-        setter_name: Optional[str] = 'SetJogParams',
-        length_unit: Optional[str] = None,        
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        if hasattr(self.parent, 'advanced_limits'):
-            advanced_limits = self.parent.advanced_limits
-
-            if length_unit is None:
-                length_unit = advanced_limits.length_unit()
-
-        self.add_parameter(
-            "step_size",
-            get_cmd=lambda: self._get_thorlabs_decimal('StepSize'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, 'StepSize'),
-            unit=length_unit,
-            docstring="Stop Mode",
-        )
+        """Phase power while moving, in percent of full power."""

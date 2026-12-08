@@ -1,5 +1,5 @@
-try:
-    import clr
-except ImportError:
-    print("Could not import 'clr'. Please install the 'pythonnet' package by running: pip install pythonnet")
-    raise  # re-raise the ImportError after printing the message
+"""Thorlabs Kinesis .NET drivers: the classes mirroring the Kinesis .NET API.
+
+.NET (pythonnet) is loaded when the first instrument connects, so this package
+can be imported without it (docs, tests on other platforms).
+"""

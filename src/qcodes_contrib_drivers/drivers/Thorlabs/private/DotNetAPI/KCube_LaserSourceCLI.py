@@ -1,231 +1,231 @@
-import logging
-import textwrap
+"""Classes mirroring the Kinesis K-Cube laser source."""
 
-from typing import Optional
+from __future__ import annotations
 
-from .DeviceManagerCLI import IGenericDeviceCLI, IGenericCoreDeviceCLI, ILockableDeviceCLI
+import time
+from enum import STRICT, IntFlag
 
-from .qcodes_thorlabs_integration import PyDecimalNumbers, ThorlabsObjectWrapper
+from ..dotnet_integration import (
+    DecimalNumbers,
+    DotNetObjectModule,
+    DotNetParameter,
+    decimal_numbers_within,
+)
+from ..int_flag_parsers import create_int_flag_parsers
+from .DeviceManagerCLI import (
+    IDeviceScanning,
+    IGenericCoreDeviceCLI,
+    IGenericDeviceCLI,
+    ILockableDeviceCLI,
+)
 
-log = logging.getLogger(__name__)
 
+class LaserSourceStatusBits(IntFlag, boundary=STRICT):
+    """Status bits of the K-Cube laser source.
 
-class ILaserSource(IGenericDeviceCLI, IGenericCoreDeviceCLI):
+    Bits 0 to 3 are named after the .NET status properties that read them
+    (``LaserSourceStatus``), the others follow the help text.
+
+    .NET help: ``KCubeLaserSource.GetStatusBits()``.
     """
-    Interface for Laser Source devices. 
+
+    LASER_ENABLED = 1 << 0  # laser output enabled
+    KEY_ENABLED = 1 << 1  # key switch enabled
+    CLOSED_LOOP = 1 << 2  # constant power (closed loop); not set: constant current
+    SAFETY_INTERLOCK_ENABLED = 1 << 3
+    UNITS_MODE_MA = 1 << 4  # units mode mA
+    UNITS_MODE_MW = 1 << 5  # units mode mW
+    UNITS_MODE_DBM = 1 << 6  # units mode dBm
+    ERROR = 1 << 30
+
+
+CONTROL_SOURCES = {
+    "SoftwareOnly": 0,
+    "ExternalSignal": 1,
+    "WheelAndSoftware": 2,
+    "Potentiometer": 4,
+}
+"""
+Control sources: the .NET enum ``LaserSourceInputSourceFlags`` defines 0, 1
+and 2; the help of ``GetControlSource()`` documents 0, 1 and 4 ("set by
+software, potentiometer and external signal"), the C API names 4
+``KLS_Potentiometer``. The simulated device reports 4.
+"""
+
+
+class LaserLimits(DotNetObjectModule):
+    """Limits of the laser source, fixed by the device.
+
+    .NET: ``LaserLimits`` (``GetLimits()``).
     """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
 
-        laser_limits = LaserLimits(self, 'laser_limits')
-        self.add_submodule('laser_limits', laser_limits)
-
-        self.add_parameter(
-            "control_source",
-            label="Control Source",
-            get_cmd=lambda: self._get_thorlabs_enum(getter_name='GetControlSource'),
-            set_cmd=lambda x: self._set_thorlabs_enum(x, setter_name='SetControlSource'),
-            val_mapping={
-                'Software': 0, 
-                'Software, External': 1, 
-                'Software, Potentiometer, External': 4
-            },
-            docstring="Laser control source"
+    def __init__(self, parent: ILaserSource, name: str = "laser_limits") -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(
+            parent, name, dotnet_read_object=lambda: parent.dotnet_handle.GetLimits()
         )
-
-        self.add_parameter(
-            "current",
-            label="Current",
-            get_cmd=lambda: self._get_thorlabs_decimal(getter_name='GetCurrentReading'),
+        # .NET help: LaserLimits.MaxCurrent ("0 to 655.35 mA"),
+        # MaxPower ("0 to 6.5535 mW")
+        self.max_current: DotNetParameter = self.add_parameter(
+            "max_current",
+            parameter_class=DotNetParameter,
+            dotnet_property="MaxCurrent",
             unit="mA",
-            docstring="Current Current reading from the Laser Source."
+            docstring="Maximum laser current.",
         )
-        
-        self.add_parameter(
-            "wavelength",
-            label="Wavelength",
-            get_cmd=lambda: self._get_thorlabs_decimal(getter_name='GetWavelength'),
-            unit="nm",
-            docstring="Laser Source wavelength"
-        )
-        
-        self.add_parameter(
-            "set_power",
-            label="Laser Power",
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetSetPower'), 
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, setter_name='SetPower'),
+        """Maximum laser current."""
+        self.max_power: DotNetParameter = self.add_parameter(
+            "max_power",
+            parameter_class=DotNetParameter,
+            dotnet_property="MaxPower",
             unit="mW",
-            vals=PyDecimalNumbers(0, self.laser_limits.max_power())
+            docstring="Maximum laser power.",
         )
+        """Maximum laser power."""
 
-        self.add_parameter(
+
+class ILaserSource(IGenericCoreDeviceCLI, IGenericDeviceCLI):
+    """A laser source: output, power, control source and readings.
+
+    .NET: ``ILaserSource``.
+    """
+
+    _dotnet_interface = "ILaserSource"
+
+    def _add_parameters(self) -> None:
+        super()._add_parameters()
+        self.laser_limits: LaserLimits = self.add_submodule(
+            "laser_limits", LaserLimits(self)
+        )
+        """Limits of the laser source, fixed by the device."""
+        self.status_bits: DotNetParameter = self.add_parameter(
+            "status_bits",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetStatusBits",
+            max_val_age=0,
+            docstring="Status bits as a list of names, e.g. ['KEY_ENABLED', "
+            "'SAFETY_INTERLOCK_ENABLED'].",
+            **create_int_flag_parsers(LaserSourceStatusBits),
+        )
+        """Status bits as a list of names.
+
+        For example, ``['KEY_ENABLED', 'SAFETY_INTERLOCK_ENABLED']``.
+        """
+        self.output_enabled: DotNetParameter = self.add_parameter(
+            "output_enabled",
+            parameter_class=DotNetParameter,
+            dotnet_read_object=lambda: self.dotnet_handle.Status,
+            dotnet_property="LaserEnabled",
+            dotnet_setter=self.set_output,
+            max_val_age=0,
+            docstring="Whether the laser output is on. It turns on only with the key "
+            "switch on and the safety interlock in place.",
+        )
+        """Whether the laser output is on (needs the key switch and the interlock)."""
+        # mW, mA: indirect in the .NET help (SetPower takes 0 to MaxPower; the KLS
+        # example prints Status.ActualPower as mW, ActualCurrent as mA);
+        # unchecked on hardware.
+        self.power: DotNetParameter = self.add_parameter(
             "power",
-            label="Laser Power",
-            get_cmd=lambda: self._get_thorlabs_decimal(getter_name='GetPowerReading'),
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetPowerReading",
             unit="mW",
-            docstring="Current Power reading from the Laser Source"
+            max_val_age=0,
+            docstring="Measured laser power (set the power with power_setpoint).",
         )
-
-        self.add_parameter(
-            "interlock_state",
-            label="Interlock State",
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetInterlockState'),
-            docstring="Interlock State. True if the safety interlock is enabled."
+        """Measured laser power (set the power with ``power_setpoint``)."""
+        self.power_setpoint: DotNetParameter = self.add_parameter(
+            "power_setpoint",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetSetPower",
+            dotnet_setter="SetPower",
+            unit="mW",
+            vals=self._power_validator(),
+            max_val_age=0,
+            docstring="Laser power setpoint; power reads the measured power.",
         )
-
-        self.add_parameter(
-            'output_enabled',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            set_cmd=lambda x: self._api_interface.SetOn() if x else self._api_interface.SetOff(),
-            get_parser=lambda i: bool(0x1 & i),
-            docstring=textwrap.dedent(
-                """
-                Laser Output Enabled State.
-
-                Indicates whether the laser output is enabled.
-
-                Laser will be enabled only if interlock is in place AND
-                keyswitch is at ON position. 
-                """
-            )
-        )
-
-        self.add_parameter(
-            'key_switch_enabled',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x2 & i),
-            docstring=textwrap.dedent(
-                """
-                Key Switch Enabled State.
-
-                Indicates whether the key switch is enabled.
-                """
-            )
-        )
-
-        self.add_parameter(
-            'control_mode',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x4 & i),
-            val_mapping={
-                'Constant I (Open Loop)': False,
-                'Constant P (Closed Loop)': True
-            },
-            docstring=textwrap.dedent(
-                """
-                Laser Control Mode.
-
-                Indicates the control mode of the laser.
-                """
-            )
-        )
-
-        self.add_parameter(
-            'safety_interlock_enabled',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x8 & i),
-            docstring=textwrap.dedent(
-                """
-                Safety Interlock Enabled State.
-
-                Indicates whether the safety interlock is enabled.
-                """
-            )
-        )
-
-        self.add_parameter(
-            'units_mode_mA',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x10 & i),
-            docstring=textwrap.dedent(
-                """
-                Units Mode - mA.
-
-                Indicates if the units mode is set to milliAmperes (mA).
-                """
-            )
-        )
-
-        self.add_parameter(
-            'units_mode_mW',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x20 & i),
-            docstring=textwrap.dedent(
-                """
-                Units Mode - mW.
-
-                Indicates if the units mode is set to milliWatts (mW).
-                """
-            )
-        )
-
-        self.add_parameter(
-            'units_mode_dBm',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x40 & i),
-            docstring=textwrap.dedent(
-                """
-                Units Mode - dBm.
-
-                Indicates if the units mode is set to decibel-milliwatts (dBm).
-                """
-            )
-        )
-
-        self.add_parameter(
-            'error',
-            get_cmd=lambda: self._get_thorlabs_attribute(getter_name='GetStatusBits'),
-            get_parser=lambda i: bool(0x40000000 & i),
-            docstring=textwrap.dedent(
-                """
-                Error Flag.
-
-                Indicates if an error is present.
-                """
-            )
-        )
-
-
-class LaserLimits(ThorlabsObjectWrapper):
-    """
-    The Laser limits structure. 
-
-    The Laser Limits are defined by the Laser Source and are Read Only. 
-
-    Attributes:
-        max_current: The Laser Source maximum current.
-        max_power: The Laser Source maximum power.
-    """
-    def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = None,
-        getter_name: Optional[str] = 'GetLimits',
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            'max_current',
-            get_cmd=lambda: self._get_thorlabs_decimal('MaxCurrent'),
+        """Laser power setpoint; ``power`` reads the measured power."""
+        self.current: DotNetParameter = self.add_parameter(
+            "current",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetCurrentReading",
             unit="mA",
-            docstring="The Laser Source maximum current, range 0 to 655.35 mA."
+            max_val_age=0,
+            docstring="Measured laser current.",
         )
-
-        self.add_parameter(
-            'max_power',
-            get_cmd=lambda: self._get_thorlabs_decimal('MaxPower'),
-            unit="mW",
-            docstring="The Laser Source maximum power, range 0 to 6.5535 mW."
+        """Measured laser current."""
+        # .NET help: GetWavelength() ("Wavelength in nm")
+        self.wavelength: DotNetParameter = self.add_parameter(
+            "wavelength",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetWavelength",
+            unit="nm",
+            docstring="Wavelength of the laser source, fixed (635 or 1550).",
         )
+        """Wavelength of the laser source, fixed (635 or 1550)."""
+        self.control_source: DotNetParameter = self.add_parameter(
+            "control_source",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetControlSource",
+            dotnet_setter="SetControlSource",
+            val_mapping=CONTROL_SOURCES,
+            docstring="What sets the laser power besides software: 'SoftwareOnly', "
+            "'ExternalSignal', 'WheelAndSoftware', 'Potentiometer' (.NET and its help "
+            "disagree on the values, see CONTROL_SOURCES in KCube_LaserSourceCLI).",
+        )
+        """What sets the laser power besides software (see ``CONTROL_SOURCES``)."""
+        self.interlock_state: DotNetParameter = self.add_parameter(
+            "interlock_state",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetInterlockState",
+            max_val_age=0,
+            docstring="Whether the safety interlock is enabled.",
+        )
+        """Whether the safety interlock is enabled."""
+
+    def _power_validator(self) -> DecimalNumbers:
+        """0 to ``MaxPower``; from 0 up if the device reports a maximum of 0."""
+        maximum = self.laser_limits.max_power()
+        if maximum > 0:
+            return decimal_numbers_within(0, maximum)
+        return DecimalNumbers(min_value=0)
+
+    def set_output(self, on: bool, timeout_s: float = 2.0) -> None:
+        """Switch the laser output on or off, and wait until Kinesis reports it.
+
+        Kinesis reports the change on its next status poll, so without the wait
+        ``output_enabled()`` would still read the old state.
+
+        Raises:
+            TimeoutError: Not reported on (or off) within ``timeout_s`` seconds; the
+                output turns on only with the key switch on and the interlock in
+                place. A switch-on that times out sends ``SetOff()`` first, so the
+                laser doesn't come on later, such as when the key is turned.
+        """
+        device = self.dotnet_handle
+        if on:
+            device.SetOn()
+        else:
+            device.SetOff()
+        deadline = time.monotonic() + timeout_s
+        while bool(device.Status.LaserEnabled) != on:
+            if time.monotonic() > deadline:
+                state = "on" if on else "off"
+                hint = ""
+                if on:
+                    device.SetOff()  # the help doesn't say whether SetOn() stays
+                    hint = (
+                        " (the key switch must be on and the interlock in place);"
+                        " switched off again, so it doesn't come on later"
+                    )
+                raise TimeoutError(
+                    f"{self.full_name}: output not {state} after {timeout_s} s{hint}"
+                )
+            time.sleep(0.05)
 
 
-class KCubeLaserSource(ILockableDeviceCLI, ILaserSource):
+class KCubeLaserSource(ILockableDeviceCLI, IDeviceScanning, ILaserSource):
+    """A K-Cube laser source, e.g. the KLS1550.
+
+    .NET: ``KCubeLaserSource``.
     """
-    Cube laser source. 
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-

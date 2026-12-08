@@ -1,61 +1,96 @@
-import logging
+"""The Kinesis simple motor: a motor with a few numbered positions.
 
+For example, a filter flipper: 1 and 2. It's moved to a position or homed; it cannot be
+stopped.
+
+Motion: ``move_to``, ``home``, ``is_moving``, named as for the other motors;
+blocking by default; with ``block=False`` they return a ``Motion`` (see
+``GenericMotorCLI``).
+"""
+
+from __future__ import annotations
+
+from typing import SupportsIndex
+
+from qcodes.parameters import Parameter
+from qcodes.validators import Bool
+
+from ..dotnet_integration import (
+    DotNetParameter,
+    dotnet_find_method,
+    ints_within,
+    to_dotnet,
+)
+from ..motion import Motion
 from .GenericMotorCLI import GenericMotorCLI
 
-from qcodes.validators import Ints
-
-log = logging.getLogger(__name__)
 
 class GenericSimpleMotorCLI(GenericMotorCLI):
-    """
-    Generic simple motor class.
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
+    """A motor with numbered positions.
 
-        self.add_parameter(
-            'position',
-            get_cmd=lambda: self._get_thorlabs_attribute('Position'),
-            set_cmd=self.set_position,
-            vals=self._get_position_vals(),
-            docstring='Gets the actual position.'
-            	'This parameter is motor dependent so its range is variable.'
-            	'The position or -1 if the filter is in motion.'
-            	'TODO: The operation will use the current value of "movement_timeout" for the move operation.'
+    .NET: ``GenericSimpleMotorCLI``.
+    """
+
+    def _add_parameters(self) -> None:
+        super()._add_parameters()
+        limits = self.motor_position_limits
+        self.position: DotNetParameter = self.add_parameter(
+            "position",
+            parameter_class=DotNetParameter,
+            dotnet_property="Position",
+            dotnet_setter=self._set_position,
+            vals=ints_within(limits.min_value(), limits.max_value()),
+            max_val_age=0,
+            docstring="Position number (0 while moving in the simulator; the help "
+            "says -1). Setting it moves there; it "
+            "blocks until the move is done unless wait_for_movement is False (see also "
+            "move_to).",
         )
+        """Position number (0 while moving, or -1 per the help); setting it moves there.
 
-    def set_position(self, position: int, timeout_ms=0) -> None:
+        See ``move_to``.
         """
-        Sets the target Position.
+        self.wait_for_movement: Parameter = self.add_parameter(
+            "wait_for_movement",
+            parameter_class=Parameter,
+            set_cmd=None,
+            initial_cache_value=True,
+            vals=Bool(),
+            docstring="Whether setting position waits until the move is done.",
+        )
+        """Whether setting position waits until the move is done."""
+
+    def _set_position(self, position: SupportsIndex) -> None:
+        self.move_to(position, block=self.wait_for_movement())
+
+    def move_to(
+        self, position: SupportsIndex, block: bool = True, timeout: float | None = None
+    ) -> Motion:
+        """Move to ``position``.
 
         Args:
-            position: 
-            timeout_ms: If 0 the function will return immediately.
-                        If this value is non zero, then the function will wait
-                        until the move completes or the timeout elapses,
-                        whichever comes first.                        
-        """
-        if position < 0:
-        	raise ValueError("position must be non-negative.")
-        self._api_interface.SetPosition(position, timeout_ms)
-
-    def _get_position_vals(self):
-        """
-        Retrieves the validator for the position parameter based on the stage's limit settings.
+            position: Target position number, e.g. 1 or 2; a numpy integer too.
+            block: Wait until the move is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many
+                seconds (the move continues).
 
         Returns:
-            Validator: An instance of `Numbers` for a linear range, enforcing
-                       the set minimum and maximum position values.
-
-        Raises:
-            ValueError: If the advanced limits have not been set correctly or if the mode
-            is unrecognized.
+            The motion; done when the move has completed.
         """
+        self.position.validate(position)
+        device = self.dotnet_handle
+        set_position = dotnet_find_method(device.GetType(), "SetPosition", 2)
+        dotnet_position = to_dotnet(
+            position, set_position.GetParameters()[0].ParameterType
+        )
+        return self._start_motion(
+            f"move_to({position})",
+            lambda done: device.SetPosition(dotnet_position, done),
+            block,
+            timeout,
+        )
 
-        position_min = self.motor_position_limits.travel_min()
-        position_max = self.motor_position_limits.travel_max()
-
-        if position_max > position_min:
-            return Ints(position_min, position_max)
-        else:
-            return None
+    def home(self, block: bool = True, timeout: float | None = None) -> Motion:
+        """Home the motor; arguments as :meth:`move_to`."""
+        device = self.dotnet_handle
+        return self._start_motion("home()", device.Home, block, timeout)

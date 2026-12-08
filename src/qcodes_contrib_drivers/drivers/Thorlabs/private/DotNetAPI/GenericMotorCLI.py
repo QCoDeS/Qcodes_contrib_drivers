@@ -1,298 +1,441 @@
-import logging
-from time import sleep
-from typing import Optional
+"""Classes mirroring the Kinesis GenericMotorCLI.
 
-from qcodes.utils.helpers import create_on_off_val_mapping
+The motor status bits, the motor position limits, and the generic motor with what all
+motors share (state, status bits, completion of motions).
 
-from .DeviceManagerCLI import IGenericDeviceCLI
-from .qcodes_thorlabs_integration import ThorlabsObjectWrapper, ThorlabsMixin
-
-log = logging.getLogger(__name__)
-
-class GenericMotorCLI(IGenericDeviceCLI):
-    """
-    Base class for interfacing with Thorlabs motorized stages via the GenericMotorCLI .NET API in QCoDeS.
-
-    This class provides the basic functionalities for motor control, including initialization,
-    movement, and polling. It is intended to be extended by more specific motor classes.
-
-    Attributes:
-        initializing: Determine whether this stage is initializing
-        state: Read-only parameter indicating the current state of the motor.
-        terminated: Determine whether this stage is busy
-
-    Methods:
-        home: Sends the motor to its home position.
-        clear_exceptions: Clears the last stage exceptions if any.
-    """
-
-    def __init__(self, *args, **kwargs):
-
-        if not isinstance(self, ThorlabsMixin):
-            raise TypeError("GenericMotorCLI should only be mixed with "
-                            "subclasses of ThorlabsMixin")            
-
-        super().__init__(*args, **kwargs)
-
-        motor_position_limits = LimitsData(self, 'motor_position_limits')
-        self.add_submodule('motor_position_limits', motor_position_limits)
-
-        self.add_parameter(
-            'state',
-            get_cmd=lambda: self._get_thorlabs_enum('State'),
-            val_mapping={
-                'Idle': 0,
-                'Moving': 1,
-                'Homing': 3,
-                'Initializing': 32,
-                'Stopping': 64,
-                'Terminated': 16384
-            },
-            docstring='Current motor state. One of the following: '
-                      'Idle, Moving, Homing, Initializing, Stopping, or Terminated.'
-        )
-
-        self.add_parameter(
-            'initializing',
-            get_cmd=lambda: self._get_thorlabs_attribute('Initializing'),
-            docstring='Determine whether this motor is initializing.',
-            val_mapping=create_on_off_val_mapping(
-                on_val=True, off_val=False)
-        )
-
-        self.add_parameter(
-            'terminated',
-            get_cmd=lambda: self._get_thorlabs_attribute('Terminated'),
-            docstring='Determine whether this Motor has terminated.',
-            val_mapping=create_on_off_val_mapping(
-                on_val=True, off_val=False)
-        )
-
-    def _exit_generic_motor(self):
-        """
-        Safely terminate operations at exit by:
-        * stop polling the motor
-        """
-        self.stop_polling()
-
-    def wait_for_idle(self, timeout_s=None, rate_s=0.05):
-        """
-        Block until the motor reaches an idle state.
-
-        Args:
-            timeout_s: The maximum time to wait for the motor to become idle, in seconds.
-            rate_s: The interval at which to check the motor's state, in seconds.
-    
-        Raises:
-            ThorlabsTimeoutError: If the motor does not reach an idle state within the timeout.
-        """
-        while self.state() != 'Idle':
-            if countdown.passed():
-                raise ThorlabsTimeoutError("Motor did not become idle within the timeout period")
-            sleep(rate_s)
-
-    def clear_exceptions(self) -> None:
-        """Clears the the last stage exceptions if any."""
-        self._api_interface.ClearDeviceExceptions()
-
-    def home(self, timeout_ms: int):
-        """
-        Sends the motor to it's home position.
-
-        Args:
-            timeout_ms (int): The wait timeout
-                If this is value is 0 then the function will return immediately.
-                If this value is non zero, then the function will wait until
-                the move completes or the timeout elapses, whichever comes first. 
-        """
-
-        self._api_interface.Home(timeout_ms)
-
+Motion blocks by default, so sweeps work; with ``block=False`` a motion command
+returns a :class:`Motion`, completed by the .NET completion callback.
 """
-    self.addParameter(
-        'GetLEDSwitches', # ()
-        docstring='Gets the LED switches state.'
-    )
-"""
-class ThorlabsTimeoutError(Exception):
-    """Exception raised when a Thorlabs device operation times out."""
-    pass
+
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import InvalidStateError
+from enum import STRICT, IntFlag
+from typing import Any, ClassVar
+
+from ..dotnet_integration import DotNetObjectModule, DotNetParameter
+from ..int_flag_parsers import create_int_flag_parsers
+from ..motion import (
+    Motion,
+    MotionFailed,
+    MotionStopped,
+    held_for,
+    idle_for,
+    wait_for_motion,
+)
+from .DeviceManagerCLI import IGenericCoreDeviceCLI, IGenericDeviceCLI
 
 
-class LimitsData(ThorlabsObjectWrapper):
+class DCMotorStatusBits(IntFlag, boundary=STRICT):
+    """Status bits of DC servo motors and filter flippers.
+
+    Names follow the bits the .NET status properties read (``StatusBase``,
+    ``DCStatus``: ``IsAtBackwardHWLimit`` reads bit 0, ``IsMovingForward``
+    bit 4, ``IsSettled`` bit 13); the other bits follow the help text. The
+    help's clockwise/counterclockwise does not map to one direction: it calls
+    bit 0 the "CW" limit switch, which .NET reads as the backward limit, and
+    bit 4 "moving clockwise", which .NET reads as moving forward. In the
+    simulator, a filter flipper at its last position sets bit 1 (forward).
+
+    .NET help: "DC Motor Status Bits" (``GetStatusBits()``).
     """
-    Provides an interface to the motion limits and travel modes of a Thorlabs
-    motorized stage as defined in the Thorlabs .NET API.
 
-    Attributes:
-        direction: Rotation travel direction, indicating the shortest path or specific direction.
-        mode: Travel mode of the stage, which can be linear or rotational.
-        travel_max: Maximum travel value in device units.
-        travel_min: Minimum travel value in device units.
+    BACKWARD_HARDWARE_LIMIT = 1 << 0  # help: CW hardware limit switch
+    FORWARD_HARDWARE_LIMIT = 1 << 1  # help: CCW hardware limit switch
+    MOVING_FORWARD = 1 << 4  # help: motor shaft moving clockwise
+    MOVING_BACKWARD = 1 << 5  # help: motor shaft moving counterclockwise
+    JOGGING_FORWARD = 1 << 6  # help: shaft jogging clockwise
+    JOGGING_BACKWARD = 1 << 7  # help: shaft jogging counterclockwise
+    HOMING = 1 << 9
+    HOMED = 1 << 10
+    TRACKING = 1 << 12  # DCStatus.IsTracking; not in the help
+    SETTLED = 1 << 13  # DCStatus.IsSettled; not in the help
+    POSITION_ERROR = 1 << 14  # DCStatus.IsPositionError; not in the help
+    DIGITAL_INPUT_1 = 1 << 20  # general digital inputs
+    DIGITAL_INPUT_2 = 1 << 21
+    DIGITAL_INPUT_3 = 1 << 22
+    DIGITAL_INPUT_4 = 1 << 23
+    DIGITAL_INPUT_5 = 1 << 24  # DCStatus.IsCurrentLimitError reads this bit
+    DIGITAL_INPUT_6 = 1 << 25
+    ACTIVE = 1 << 29
+    CHANNEL_ENABLED = 1 << 31
+
+
+class StepperMotorStatusBits(IntFlag, boundary=STRICT):
+    """Status bits of stepper motors, named as :class:`DCMotorStatusBits`.
+
+    Plus software limits, motor connected, interlock and error.
+
+    The software limits follow the help, in the order .NET uses for the
+    hardware limits (bit 2 "CW" = backward); .NET's ``StepperStatus``
+    software limit properties read the hardware limit bits 0 and 1 instead.
+
+    .NET help: "Stepper Motor Status Bits" (``GetStatusBits()``).
     """
+
+    BACKWARD_HARDWARE_LIMIT = 1 << 0  # help: CW hardware limit switch
+    FORWARD_HARDWARE_LIMIT = 1 << 1  # help: CCW hardware limit switch
+    BACKWARD_SOFTWARE_LIMIT = 1 << 2  # help: CW software limit switch
+    FORWARD_SOFTWARE_LIMIT = 1 << 3  # help: CCW software limit switch
+    MOVING_FORWARD = 1 << 4
+    MOVING_BACKWARD = 1 << 5
+    JOGGING_FORWARD = 1 << 6
+    JOGGING_BACKWARD = 1 << 7
+    MOTOR_CONNECTED = 1 << 8
+    HOMING = 1 << 9
+    HOMED = 1 << 10
+    INTERLOCKED = 1 << 12  # StepperStatus.IsInterlocked; not in the help
+    DIGITAL_INPUT_1 = 1 << 20
+    DIGITAL_INPUT_2 = 1 << 21
+    DIGITAL_INPUT_3 = 1 << 22
+    DIGITAL_INPUT_4 = 1 << 23
+    DIGITAL_INPUT_5 = 1 << 24
+    DIGITAL_INPUT_6 = 1 << 25
+    ACTIVE = 1 << 29
+    ERROR = 1 << 30  # StepperStatus.IsError; not in the help
+    CHANNEL_ENABLED = 1 << 31
+
+
+class LimitsData(DotNetObjectModule):
+    """Limits and travel mode of the motor.
+
+    .NET: ``LimitsData``, read through ``IGenericMotor.MotorPositionLimits``.
+    """
+
     def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = 'MotorPositionLimits',
-        getter_name: Optional[str] = None,
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            "direction",
-            get_cmd=lambda: self._get_thorlabs_enum('Direction'),
-            val_mapping={
-                'Quickest': 0,
-                'Forwards': 1,
-                'Reverse': 2
-            },
-            docstring='Gets the rotation travel direction. Can be Quickest, Forward, Reverse'
-                      'Quickest: Motor will travel in the shortest direction to reach target.'
+        self, parent: GenericMotorCLI, name: str = "motor_position_limits"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(
+            parent,
+            name,
+            dotnet_read_object=lambda: parent.dotnet_handle.MotorPositionLimits,
         )
-
-        self.add_parameter(
+        self.mode: DotNetParameter = self.add_parameter(
             "mode",
-            get_cmd=lambda: self._get_thorlabs_enum('Mode'),
-            val_mapping={
-                'LinearRange': 0,
-                'RotationalUnlimited': 1,
-                'RotationalRange': 2
-            },
-            docstring='Gets the travel mode, Linear or Rotational.'
-                      ''
-                      '  LinearRange - The rotation has a fixed range of travel.'
-                      '  RotationalUnlimited - The rotation has an unlimited range of travel.'
-                      '  RotationalRange - The rotation has a full 360 travel.'
+            parameter_class=DotNetParameter,
+            dotnet_property="Mode",
+            docstring="Travel mode: 'LinearRange', 'RotationalUnlimited' or "
+            "'RotationalRange' (wraps at 360 deg).",
         )
-
-        self.add_parameter(
-            "travel_max",
-            get_cmd=lambda: self._get_thorlabs_attribute('MaxValue'),
-            docstring='Gets the maximum travel value in Device Units. '
+        """Travel mode: 'LinearRange', 'RotationalUnlimited' or 'RotationalRange'."""
+        self.direction: DotNetParameter = self.add_parameter(
+            "direction",
+            parameter_class=DotNetParameter,
+            dotnet_property="Direction",
+            docstring="Direction of rotational moves, e.g. 'Quickest'.",
         )
-
-        self.add_parameter(
-            "travel_min",
-            get_cmd=lambda: self._get_thorlabs_attribute('MinValue'),
-            docstring='Gets the minimum travel value in Device Units. '
+        """Direction of rotational moves, e.g. 'Quickest'."""
+        self.limits_software_approach_policy: DotNetParameter = self.add_parameter(
+            "limits_software_approach_policy",
+            parameter_class=DotNetParameter,
+            dotnet_property="LimitsSoftwareApproachPolicy",
+            docstring="How moves beyond the software limits are handled.",
         )
+        """How moves beyond the software limits are handled."""
+        # .NET help: LimitsData.MinValue, MaxValue ("in Device Units")
+        self.min_value: DotNetParameter = self.add_parameter(
+            "min_value",
+            parameter_class=DotNetParameter,
+            dotnet_property="MinValue",
+            docstring="Minimum position (device units; for flippers the first "
+            "position).",
+        )
+        """Minimum position (device units; for flippers the first position)."""
+        self.max_value: DotNetParameter = self.add_parameter(
+            "max_value",
+            parameter_class=DotNetParameter,
+            dotnet_property="MaxValue",
+            docstring="Maximum position (device units; for flippers the last "
+            "position).",
+        )
+        """Maximum position (device units; for flippers the last position)."""
 
 
-class StatusBase(ThorlabsObjectWrapper):
+class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
+    """A Kinesis motor: state, status bits, enabling, and the completion of motions.
+
+    Subclasses set ``_status_bits_type`` to the device's status bit table.
+
+    .NET: ``GenericMotorCLI`` (interface ``IGenericMotor``).
     """
-    Serves as a common base for representing the status of Thorlabs motorized stages.
 
-    This class allows access to various status information of a motor, such as limit states,
-    motion states, and error conditions.
+    _dotnet_interface = "IGenericMotor"
+    _status_bits_type: ClassVar[type[IntFlag]] = DCMotorStatusBits
+    _idle_limit_s: ClassVar[float] = 5.0
+    """A motion fails when the motor stays idle this long without its callback.
 
-    Attributes:
-        limit_hw_bwd: Indicates if the motor is at the backward hardware limit.
-        limit_hw_fwd: Indicates if the motor is at the forward hardware limit.
-        limit_hw: Indicates if the motor is at any hardware limit.
-        enabled: Indicates if the stage is enabled for operation.
-        error: Indicates if there is an error condition on the motor.
-        homed: Indicates if the motor has been successfully homed.
-        homing: Indicates if the motor is currently in the process of homing.
-        in_motion: Indicates if the motor is currently in motion.
-        jogging: Indicates if the motor is currently jogging.
-        jogging_bwd: Indicates if the motor is jogging in the backward direction.
-        jogging_fwd: Indicates if the motor is jogging in the forward direction.
-        moving: Indicates if the motor is moving.
-        moving_bwd: Indicates if the motor is moving backward.
-        moving_fwd: Indicates if the motor is moving forward.
+    Kinesis may ignore a command without an error (the simulated TDC001 with a
+    CR1-Z6 ignores ``Home()``). Moving or homing resets the count, so an ongoing
+    motion of any length is not affected; it must exceed the status lag (one
+    polling period) and any settling before the callback.
     """
-    def __init__(
-        self, parent, name,
-        object_key: Optional[str] = 'Status',
-        getter_name: Optional[str] = None,
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):    
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
 
-        self.add_parameter(
-            "limit_hw_bwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtBackwardHWLimit'),
-            docstring='Determine whether this motor is at backward limit.'
+    def _add_parameters(self) -> None:
+        super()._add_parameters()
+        self._motions: set[Motion] = set()
+        self._motions_lock = threading.Lock()
+        self.motor_position_limits: LimitsData = self.add_submodule(
+            "motor_position_limits", LimitsData(self)
         )
-
-        self.add_parameter(
-            "limit_hw_fwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtForwardHWLimit'),
-            docstring='Determine whether this motor is at forward limit.'
+        """Limits and travel mode of the motor."""
+        self.state: DotNetParameter = self.add_parameter(
+            "state",
+            parameter_class=DotNetParameter,
+            dotnet_property="State",
+            max_val_age=0,
+            docstring="Motor state, e.g. 'Idle', 'Moving', 'Homing'.",
         )
-
-        self.add_parameter(
-            "limit_hw",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtHWLimit'),
-            docstring='Determine whether this motor is at limit.'
+        """Motor state, e.g. 'Idle', 'Moving', 'Homing'."""
+        self.status_bits: DotNetParameter = self.add_parameter(
+            "status_bits",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetStatusBits",
+            max_val_age=0,
+            docstring="Status bits as a list of names, e.g. "
+            "['HOMED', 'CHANNEL_ENABLED'].",
+            **create_int_flag_parsers(self._status_bits_type),
         )
-
-        self.add_parameter(
+        """Status bits as a list of names, e.g. ``['HOMED', 'CHANNEL_ENABLED']``."""
+        self.enabled: DotNetParameter = self.add_parameter(
             "enabled",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsEnabled'),
-            docstring='Determine whether this stage is enabled.'
+            parameter_class=DotNetParameter,
+            dotnet_property="IsEnabled",
+            dotnet_setter=lambda on: (
+                self.enable_device() if on else self.disable_device()
+            ),
+            max_val_age=0,
+            docstring="Whether the motor is enabled (powered).",
         )
+        """Whether the motor is enabled (powered)."""
+        self.initializing: DotNetParameter = self.add_parameter(
+            "initializing",
+            parameter_class=DotNetParameter,
+            dotnet_property="Initializing",
+            max_val_age=0,
+            docstring="Whether the motor is initializing.",
+        )
+        """Whether the motor is initializing."""
+        self.terminated: DotNetParameter = self.add_parameter(
+            "terminated",
+            parameter_class=DotNetParameter,
+            dotnet_property="Terminated",
+            max_val_age=0,
+            docstring="Whether the motor has been shut down.",
+        )
+        """Whether the motor has been shut down."""
 
-        self.add_parameter(
-            "error",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsError'),
-            docstring='Determine whether this motor is error.'
-        )
+    def is_moving(self) -> bool:
+        """Whether the motor is moving, homing or jogging (``Status.IsInMotion``).
 
-        self.add_parameter(
-            "homed",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsHomed'),
-            docstring='Determine whether this motor is homed.'
-        )
+        .NET's ``Status.IsMoving`` covers moves only (status bits 4 and 5).
+        """
+        return bool(self.dotnet_handle.Status.IsInMotion)
 
-        self.add_parameter(
-            "homing",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsHoming'),
-            docstring='Determine whether this motor is homing.'
-        )
+    def enable_device(self, timeout_s: float = 2.0) -> None:
+        """Enable the motor, and wait until Kinesis reports it enabled.
 
-        self.add_parameter(
-            "in_motion",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsInMotion'),
-            docstring='Determine whether this motor is in motion.'
-        )
+        Kinesis checks the polled status before each motion command, so a move
+        right after ``EnableDevice()`` would fail with ``DeviceNotEnabledException``.
 
-        self.add_parameter(
-            "jogging",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsJogging'),
-            docstring='Determine whether this motor is jogging.'
-        )
+        Raises:
+            TimeoutError: Not reported enabled within ``timeout_s`` seconds.
+        """
+        self.dotnet_handle.EnableDevice()
+        self._wait_until_enabled_is(True, timeout_s)
 
-        self.add_parameter(
-            "jogging_bwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsJoggingBackward'),
-            docstring='Determine whether this motor is jogging backward.'
-        )
+    def disable_device(self, timeout_s: float = 2.0) -> None:
+        """Disable the motor, and wait until Kinesis reports it disabled.
 
-        self.add_parameter(
-            "jogging_fwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsJoggingForward'),
-            docstring='Determine whether this motor is jogging forward.'
-        )
+        Pending motions fail with ``MotionStopped``; a motion ended this way gets
+        no completion callback. Kinesis reports the change on its next status
+        poll, so without the wait ``enabled()`` would still read True.
 
-        self.add_parameter(
-            "moving",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsMoving'),
-            docstring='Determine whether this motor is moving.'
-        )
+        Raises:
+            TimeoutError: Not reported disabled within ``timeout_s`` seconds.
+        """
+        self.dotnet_handle.DisableDevice()
+        self._fail_pending_motions("was ended: the motor was disabled")
+        self._wait_until_enabled_is(False, timeout_s)
 
-        self.add_parameter(
-            "moving_bwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsMovingBackward'),
-            docstring='Determine whether this motor is moving backward.'
-        )
+    def _wait_until_enabled_is(self, enabled: bool, timeout_s: float) -> None:
+        """Wait until Kinesis' polled ``IsEnabled`` is ``enabled``."""
+        device = self.dotnet_handle
+        deadline = time.monotonic() + timeout_s
+        while bool(device.IsEnabled) != enabled:
+            if time.monotonic() > deadline:
+                state = "enabled" if enabled else "disabled"
+                raise TimeoutError(f"{self.full_name}: not {state} after {timeout_s} s")
+            time.sleep(0.05)
 
-        self.add_parameter(
-            "moving_fwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsMovingForward'),
-            docstring='Determine whether this motor is moving forward.'
+    def clear_device_exceptions(self) -> None:
+        """Clear the last device exceptions, if any."""
+        self.dotnet_handle.ClearDeviceExceptions()
+
+    def _fail_pending_motions(self, reason: str) -> None:
+        """Fail all pending motions with :class:`MotionStopped`.
+
+        The device reports nothing.
+        """
+        with self._motions_lock:
+            pending, self._motions = self._motions, set()
+        for motion in pending:
+            with contextlib.suppress(InvalidStateError):  # completed meanwhile
+                motion.set_exception(MotionStopped(f"{motion.description} {reason}"))
+
+    def _shut_down_device(self, device: Any) -> None:
+        if hasattr(self, "_motions"):  # not if connecting failed before
+            self._fail_pending_motions("was ended: the device was closed")
+        super()._shut_down_device(device)
+
+    def _end_when_idle(self, motion: Motion) -> None:
+        """Complete ``motion`` with None once the motor has stopped by itself.
+
+        For a motion without a completion callback, such as a continuous move
+        that runs into a limit. The motor counts as stopped after
+        ``_idle_limit_s`` idle: the status lags the command (in the simulator,
+        0.4 s at the default polling rate). A thread watches it until the
+        motion is done, also when ``stop()`` fails it.
+        """
+        idle = idle_for(self._idle_limit_s, self)
+
+        def watch() -> None:
+            while True:
+                with contextlib.suppress(TimeoutError):
+                    motion.exception(timeout=0.1)
+                    return  # done: stopped, disabled or closed
+                try:
+                    stopped = idle()
+                except Exception:  # closed meanwhile
+                    return
+                if stopped:
+                    with self._motions_lock:
+                        self._motions.discard(motion)
+                    with contextlib.suppress(InvalidStateError):
+                        motion.set_result(None)
+                    return
+
+        threading.Thread(
+            target=watch, name=f"{self.full_name} {motion.description}", daemon=True
+        ).start()
+
+    def _dotnet_completion_callback(self, completed: Callable[[int], None]) -> Any:
+        """``completed`` as the .NET ``Action<UInt64>`` a motion command takes."""
+        from System import Action, UInt64
+
+        return Action[UInt64](completed)
+
+    def _completed(self, motion: Motion, command_id: int) -> None:
+        """Complete ``motion`` from its callback, or fail it with the device's error.
+
+        Runs on a .NET thread. The help's examples call
+        ``ThrowLastDeviceException()`` after a motion's callback.
+
+        Drops the motion's delegate, which has fired: it holds this callback,
+        which holds the motion, a cycle through pythonnet that neither garbage
+        collector sees (about 2 kB per motion). A motion that ends otherwise
+        keeps its delegate, since Kinesis may still call it, also after the
+        device was closed.
+        """
+        motion._callback = None
+        if getattr(self, "_device", None) is None:  # closed; close() failed it
+            return
+        with self._motions_lock:
+            self._motions.discard(motion)
+        try:
+            self.dotnet_handle.ThrowLastDeviceException()
+        except Exception as error:  # Kinesis' exception, as raised
+            with contextlib.suppress(InvalidStateError):  # failed by stop()
+                motion.set_exception(error)
+            return
+        with contextlib.suppress(InvalidStateError):  # failed by stop()
+            motion.set_result(int(command_id))
+
+    def _start_motion(
+        self,
+        description: str,
+        start: Callable[[Any], Any],
+        block: bool,
+        timeout: float | None,
+        track: bool = True,
+    ) -> Motion:
+        """Start a .NET motion command with a completion callback; wait if ``block``."""
+        motion = Motion(description)
+        motion._callback = self._dotnet_completion_callback(
+            lambda command_id: self._completed(motion, command_id)
         )
+        with self._motions_lock:
+            # An earlier error is not this one's. Kinesis keeps one error per
+            # device, so a pending motion's is left for its own callback.
+            if not self._motions:
+                self.dotnet_handle.ClearDeviceExceptions()
+        if track:
+            with self._motions_lock:
+                self._motions.add(motion)
+        try:
+            motion.command_id = int(start(motion._callback))
+        except Exception:
+            with self._motions_lock:
+                self._motions.discard(motion)
+            raise
+        if block:
+            self._wait_for_motion(motion, timeout)
+        return motion
+
+    def _stop_immediately(self) -> None:
+        """Stop at once (Ctrl+C while waiting); motors that can stop override this."""
+
+    def _disabled_for(self, seconds: float) -> Callable[[], bool]:
+        """A check that is True once the motor was disabled ``seconds``."""
+        return held_for(seconds, lambda: not self.dotnet_handle.IsEnabled)
+
+    def _motion_failure(
+        self, disabled: Callable[[], bool], idle: Callable[[], bool]
+    ) -> str | None:
+        """Why a motion cannot complete, or None.
+
+        The motor was disabled for two polling periods (``disabled``; the status
+        lags ``enable_device()``), or it stayed idle ``_idle_limit_s`` without
+        the motion's callback (``idle``, from :func:`idle_for`).
+        """
+        if disabled():
+            return "the motor was disabled, which ends a motion without its callback"
+        if idle():
+            return (
+                f"the motor stayed idle for {self._idle_limit_s} s without "
+                f"completing it; the device may have ignored the command"
+            )
+        return None
+
+    def _wait_for_motion(
+        self,
+        motion: Motion,
+        timeout: float | None,
+        finished: Callable[[], bool] = lambda: False,
+        watch: bool = True,
+    ) -> None:
+        """Wait for ``motion`` (see :func:`wait_for_motion`); Ctrl+C stops the motor.
+
+        With ``watch``, the motion fails when the motor is disabled or stays
+        idle without its callback; ``stop()`` waits without, since either ends
+        a stop.
+        """
+        disabled = self._disabled_for(2 * self._polling_rate_ms / 1000)
+        idle = idle_for(self._idle_limit_s, self)
+
+        def failure() -> str | None:
+            return self._motion_failure(disabled, idle) if watch else None
+
+        try:
+            wait_for_motion(motion, timeout, failure, finished)
+        except MotionFailed:
+            with self._motions_lock:
+                self._motions.discard(motion)
+            raise
+        except KeyboardInterrupt:
+            self._stop_immediately()
+            raise

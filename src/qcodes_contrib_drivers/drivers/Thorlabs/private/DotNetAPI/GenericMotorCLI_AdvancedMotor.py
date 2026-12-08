@@ -1,576 +1,815 @@
-import logging
-from decimal import Decimal as PyDecimal
-from typing import Optional, Union
+"""The Kinesis advanced motor: position, motion and the motor's settings.
 
-from qcodes.instrument.channel import InstrumentBase
-from qcodes.utils.helpers import create_on_off_val_mapping
-import clr
-from System import Decimal as DotNetDecimal
+They're in real-world units (mm or degrees, from the stage configuration).
 
-from .GenericMotorCLI import GenericMotorCLI, StatusBase
+Motion: ``move_to``, ``move_by``, ``home``, ``jog``, ``move_continuous``,
+``stop``, ``is_moving``, the names the Thorlabs C drivers and pylablib share, so
+scripts work across drivers; blocking by default; with ``block=False`` they
+return a ``Motion`` (see ``GenericMotorCLI``).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from collections.abc import Callable
+from decimal import ROUND_CEILING, Decimal
+from typing import Any, ClassVar
+
+from qcodes.parameters import Parameter
+from qcodes.validators import Bool
+
+from ..dotnet_integration import (
+    DecimalNumbers,
+    DotNetObjectModule,
+    DotNetParameter,
+    decimal_numbers_within,
+    from_dotnet_decimal,
+    to_dotnet_decimal,
+)
+from ..motion import Motion, idle_for
+from .GenericMotorCLI import GenericMotorCLI
 from .GenericMotorCLI_ControlParameters import (
-    HomeParameters, LimitSwitchParameters, VelocityParameters, JogParameters)
-from .qcodes_thorlabs_integration import PyDecimalNumbers, ThorlabsObjectWrapper
+    HomeParameters,
+    JogParameters,
+    LimitSwitchParameters,
+    VelocityParameters,
+)
+from .kinesis_dotnet import close_stage_names, stage_names, warn_at_caller
+
+_DIRECTIONS = {"forward": "Forward", "reverse": "Backward"}
 
 
-log = logging.getLogger(__name__)
+DEVICE_PARAMETERS = "UseDeviceSettings"
+STORED_SETTINGS = "UseFileSettings"
 
 
-class GenericAdvancedMotorCLI(GenericMotorCLI):
+def settings_source(
+    startup_settings_mode: str, working_settings_load_option: str
+) -> str:
+    """Where the settings come from: the device, or the PC.
+
+    Returns :data:`DEVICE_PARAMETERS` or :data:`STORED_SETTINGS`.
+
+    Args:
+        startup_settings_mode: The driver's ``startup_settings_mode``.
+        working_settings_load_option: The loaded configuration's
+            ``WorkingSettingsLoadOption``: the device's "Settings preference"
+            in the Kinesis application, whatever mode was loaded.
     """
-    Interface to Thorlabs' GenericAdvancedMotorCLI as a Qcodes Instrument class.
+    if startup_settings_mode == "UseConfiguredSettings":
+        startup_settings_mode = working_settings_load_option
+    if startup_settings_mode in (DEVICE_PARAMETERS, STORED_SETTINGS):
+        return startup_settings_mode
+    raise ValueError(
+        f"Kinesis reports the settings source {startup_settings_mode!r}, expected "
+        f"{DEVICE_PARAMETERS!r} or {STORED_SETTINGS!r}; pass one of them as "
+        f"startup_settings_mode"
+    )
 
-    Extends GenericMotorCLI to provide additional advanced features as per 
-    Thorlabs' .NET API's inheritance structure, interfaced through QCoDeS.
 
-    Attributes:
-        advanced_limits: Module for advanced motor limits settings.
-        can_home: Determine if we can home
-        home_parameters: Module for home position parameters.
-        needs_homing: Home requiring stage
-        velocity_parameters: Module for velocity settings.
-        status: Module representing the current status of the device.
-        limit_switch_parameters: Module for limit switch settings.
-        wait_for_movement: Flag to wait for the move operation to finish.
-        position: Parameter for the current position of the stage.
+def stage_to_write(
+    source: str,
+    actuator_name: str | None,
+    configured: str,
+    integrated: str | None,
+    device: str,
+    no_stage_advice: str | None = None,
+) -> str | None:
+    """The stage whose settings connecting writes to the device, or None.
 
-    Methods:
-        home: Sends the motor to its home position considering 'wait_for_movement'.
+    Args:
+        source: :func:`settings_source`.
+        actuator_name: The stage the caller chose, or None.
+        configured: The stage stored in Kinesis for the device; 'Default' if
+            none (a generic scaling, positions do not match a real stage).
+        integrated: The stage built into the device (K10CR1), or None.
+        device: Names the device in messages.
+        no_stage_advice: What to do when no stage is known, if the device type
+            knows better than "set the stage there" (the TST001 with old firmware).
+
+    Raises:
+        ValueError: ``actuator_name`` with the device's own parameters, which
+            would need a write; the message names the ways out.
+
+    Warns:
+        UserWarning: No stage known, so positions are in a generic scaling; or
+            ``actuator_name`` differs from the stage stored in Kinesis.
     """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        advanced_limits = AdvancedMotorLimits(self, 'advanced_limits')
-        self.add_submodule('advanced_limits', advanced_limits)
-
-        home_parameters = HomeParameters(self, 'home_parameters')
-        self.add_submodule('home_parameters', home_parameters)
-
-        velocity_parameters = VelocityParameters(self, 'velocity_parameters')
-        self.add_submodule('velocity_parameters', velocity_parameters)
-
-        jog_parameters = JogParameters(self, 'jog_parameters')
-        self.add_submodule('jog_parameters', jog_parameters)
-
-        status_class = self._status_class()
-        status = status_class(self, 'status')
-        self.add_submodule('status', status)
-
-        limit_switch_parameters = LimitSwitchParameters(self, 'limit_switch_parameters')
-        self.add_submodule('limit_switch_parameters', limit_switch_parameters)
-
-        self._wait_for_movement = True  # Default value
-
-        self.add_parameter(
-            'backlash',
-            get_cmd=lambda: self._get_thorlabs_decimal(getter_name='GetBacklash'),
-            set_cmd=lambda x: self._set_thorlabs_decimal(x, getter_name='SetBacklash'),
-            unit=self.advanced_limits.length_unit()
-        ),
-        
-
-        self.add_parameter(
-            'enabled',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsEnabled'),
-            set_cmd=self._set_enabled_state, 
-            docstring='Determine whether this stage is enabled.',
-            val_mapping=create_on_off_val_mapping(
-                on_val=True, off_val=False)
-        )
-
-        self.add_parameter(
-            'wait_for_movement',
-            get_cmd=lambda: self._wait_for_movement,
-            set_cmd=lambda x: setattr(self, '_wait_for_movement', x),
-            val_mapping=create_on_off_val_mapping(
-                on_val=True, off_val=False),            
-            docstring='Wait for the move operation to finish.'
-        )
-
-        self.add_parameter(
-            'position',
-            get_cmd=lambda: self._get_thorlabs_decimal('Position'),
-            set_cmd=self._set_position,
-            vals=self._get_position_vals(),
-            unit=self.advanced_limits.length_unit(),
-            docstring='Position of the stage. '
-                      'TODO: The operation will use the current value of "movement_timeout" for the move operation.'
-        )
-
-        self.add_parameter(
-            'needs_homing',
-            get_cmd=lambda: self._get_thorlabs_attribute('NeedsHoming'),
-            docstring='Determines whether the motor is of a type that must be Homed before a valid move can be performed.',
-        )
-
-        self.add_parameter(
-            'can_home',
-            get_cmd=lambda: self._get_thorlabs_attribute('CanHome'),
-            docstring='Determine if we can home.'
-        )
-
-
-
-    def _get_position_vals(self):
-        """
-        Retrieves the validator for the position parameter based on the stage's limit settings.
-
-        This method checks the mode of the motor to determine if it operates within a
-        rotational range or a linear range. It returns a Validator object that enforces
-        the minimum and maximum allowable positions for the motor. For a rotational range,
-        the Validator ensures the position is within 0-360 degrees, accounting for multiple
-        rotations. For a linear range, it simply enforces the minimum and maximum position
-        values as set by the advanced limits.
-
-        Returns:
-            Validator: An instance of `RotationalStageValidator` if the motor operates in
-            a rotational range, enforcing a 0-360 degrees limit, or an instance of
-            `Numbers` for a linear range, enforcing the set minimum and maximum position values.
-
-        Raises:
-            ValueError: If the advanced limits have not been set correctly or if the mode
-            is unrecognized.
-        """
-
-        position_min = self.advanced_limits.length_min()
-        position_max = self.advanced_limits.length_max()
-
-        if position_max > position_min:
-            if self.motor_position_limits.mode() == 'RotationalRange':
-                return RotationalStageValidator(position_min, position_max)
-            else:
-                return PyDecimalNumbers(position_min, position_max)
-        else:
-            return None
-
-    def _status_class(self):
-        """
-        Determines the appropriate class for the status submodule based on the type of `api_interface`.
-
-        Returns:
-            The appropriate class for the status submodule.
-        """
-        StepperStatusType = "<class 'Thorlabs.MotionControl.GenericMotorCLI.AdvancedMotor.StepperStatus'>"
-        DCStatusType = "<class 'Thorlabs.MotionControl.GenericMotorCLI.AdvancedMotor.DCStatus'>"
-
-        status_type = str(type(self._api_interface.Status))
-
-        if status_type == StepperStatusType:
-            return StepperStatus
-        elif status_type == DCStatusType:
-            return DCStatus
-        else:
-            return StatusBase
-
-    def home(self) -> None:
-        """
-        Send the motor to its home position.
-
-        This operation considers the current value of "wait_for_movement" for
-        the move operation.
-
-        Raises:
-            NotImplementedError: If the inherited method is not implemented.
-        """
-        # Calculate the maximum distance the motor can move
-        max_distance = abs(
-            self.advanced_limits.length_max() - 
-            self.advanced_limits.length_min()
-        )
-
-        # Determine timeout based on whether the motor should wait for movement
-        if self.wait_for_movement():
-            # Calculate required time for the movement
-            time_needed = self._compute_move_time_ms(
-                max_distance,
-                self.advanced_limits.acceleration_max(),
-                self.home_parameters.velocity()
+    if source == DEVICE_PARAMETERS:
+        if actuator_name is not None:
+            raise ValueError(
+                f"{device}: actuator_name {actuator_name!r} needs the stage's "
+                f"settings written to the device, but Kinesis is to use the "
+                f"device's own parameters. Either leave out actuator_name and choose "
+                f"the stage in the Kinesis application (it asks when it first loads "
+                f"the device; 'Purge settings' lets you choose again), or pass "
+                f"startup_settings_mode='UseFileSettings', or set the device's "
+                f"'Settings preference' in the Kinesis application to 'Use Stored "
+                f"Settings'."
             )
-            timeout_ms = 2000 + time_needed
-        else:
-            timeout_ms = 0
-
-        # Call the parent class's home method
-        super().home(timeout_ms)
-
-    def _set_position(self, position) -> None:
-        """
-        Moves the axis to the specified position.
-        If 'wait_for_movement' is set to False, the method will return immediately.
-
-        This method commands the axis to move to a given position, provided that the axis 
-        has been previously homed. It calculates the movement timeout based on the 
-        maximum acceleration and the set homing velocity. If the axis operates in a 
-        rotational mode, it accounts for the wrap-around behavior to determine the 
-        shortest path to the target position. For non-rotational modes, it simply 
-        calculates the direct distance to the target position.
-
-        Args:
-            position: The desired absolute position to move the axis to.
-
-        Raises:
-            AxisNotHomedError: Raised if the axis has not been homed prior to the 
-                               move command.
-            NotImplementedError: Raised if the current direction setting is not 
-                                 configured to 'Quickest', which is required for 
-                                 calculating the shortest path.
-        """
-        if not self.status.homed():
-            raise AxisNotHomedError("The axis must be homed before setting its position.")
-
-        actual_direction = self.motor_position_limits.direction()
-        if actual_direction != 'Quickest':
-            raise NotImplementedError
-
-        # Check if the axis mode is rotational and adjust the target position accordingly
-        mode = self.motor_position_limits.mode()
-        current_position = self.position()
-        if mode == 'RotationalRange':
-            # Normalize the current and target positions to a 0-360 range
-            current_position %= 360
-            position %= 360
-
-            # Compute the shortest distance considering the rotational wrap-around
-            direct_distance = abs(current_position - position)
-            wrap_around_distance = 360 - direct_distance
-            shortest_distance = min(direct_distance, wrap_around_distance)
-        else:
-            # For non-rotational modes, compute the distance directly
-            shortest_distance = abs(current_position - position)
-
-        if self.wait_for_movement():
-            # Calculate time required for movement based on the shortest distance
-            time_needed = self._compute_move_time_ms(
-                shortest_distance,
-                self.advanced_limits.acceleration_max(),
-                self.home_parameters.velocity()
+        if configured == "Default":
+            warn_at_caller(
+                f"{device}: no stage set in the Kinesis application, so positions "
+                f"are in a generic scaling. "
+                + (
+                    no_stage_advice
+                    or "Set the stage there, or pass actuator_name with "
+                    "startup_settings_mode='UseFileSettings'."
+                ),
             )
-            timeout_ms = 1000 + time_needed
-        else:
-            timeout_ms = 0
-
-        self.move_to(position, timeout_ms)
-
-    def move_to(self, position: DotNetDecimal, timeout_ms=0) -> None:
-        """
-        Move the device to the position identified in Real World Units.
-
-        Args:
-            position: 
-            timeout_ms: If 0 the function will return immediately.
-                        If this value is non zero, then the function will wait
-                        until the move completes or the timeout elapses,
-                        whichever comes first. 
-        """
-        self._api_interface.MoveTo(DotNetDecimal(position), timeout_ms)
-
-    def _set_enabled_state(self, value: bool) -> None:
-        """
-        Set the enabled state of the stage.
-
-        This method enables or disables the stage based on the boolean value
-        provided as an argument. It calls the respective `enable` or `disable`
-        methods to change the state of the stage.
-
-        Args:
-            value (bool): The state to set. True to enable, False to disable.
-
-        Returns:
-            None: This method does not return anything.
-
-        """
-        if value:
-            self.enable()
-        else:
-            self.disable()
-
-    def _compute_move_time_ms(
-        self, 
-        distance: Union[PyDecimal, float, int], 
-        acceleration: Union[PyDecimal, float, int], 
-        velocity_max: Union[PyDecimal, float, int]
-    ) -> int:
-        """
-        Compute the time required for the motor to move a given distance.
-
-        The function calculates the time required based on acceleration,
-        maximum velocity, and distance to be covered. The time is returned
-        in milliseconds.
-
-        Args:
-            distance (PyDecimal | float | int): Distance the motor needs to cover.
-            acceleration (PyDecimal | float | int): Acceleration of the motor.
-            velocity_max (PyDecimal | float | int): Maximum velocity the motor can attain.
-
-        Returns:
-            int: Time required in milliseconds to cover the given distance.
-
-        Raises:
-            NotImplementedError: Raised if the units are not supported.
-        """
-    
-        # Convert all inputs to float for calculations
-        distance = float(distance)
-        acceleration = float(acceleration)
-        velocity_max = float(velocity_max)
-
-        # Check if the units are in "/s" and "/s²" to determine the time factor
-        unit_s = (
-            self.advanced_limits.acceleration_unit().endswith("/s²") and
-            self.advanced_limits.velocity_unit().endswith("/s")
+        return None
+    if actuator_name is None:
+        stage = configured if configured != "Default" else integrated
+        if stage is None:  # writing the generic settings would only overwrite
+            warn_at_caller(
+                f"{device}: no stage set in the Kinesis application, so positions "
+                f"are in a generic scaling and nothing is written to the device. "
+                + (no_stage_advice or "Set the stage there, or pass actuator_name."),
+            )
+        return stage
+    if configured not in ("Default", actuator_name):
+        warn_at_caller(
+            f"{device}: actuator_name {actuator_name!r} differs from the stage set "
+            f"in the Kinesis application ({configured!r}); using {actuator_name!r}. "
+            f"A wrong stage scales all positions.",
         )
+    return actuator_name
 
-        if unit_s:
-            time_factor = 1000
-        else:
-            raise NotImplementedError("Units other than '/s' and '/s²' are not supported.")
 
-        # Calculate the time required to reach the maximum velocity
-        t_acc = velocity_max / acceleration
+class KinesisDeviceLimitsWarning(UserWarning):
+    """The velocity and acceleration maxima are the device's current settings.
 
-        # Calculate the distance covered during acceleration and deceleration
-        d_acc_dec = acceleration * (t_acc ** 2)
+    Warned at connect when Kinesis reports them instead of the stage's limits (see
+    :func:`device_settings_maximum`). Each motor driver's module exports it; silence
+    it with ``warnings.filterwarnings("ignore", category=KinesisDeviceLimitsWarning)``
+    after ``from ...thorlabs_tst001_dotnet import KinesisDeviceLimitsWarning``.
+    """
 
-        # Calculate the distance covered during constant velocity
-        d_con = distance - d_acc_dec
 
-        if d_con < 0:
-            # The object never reaches max velocity; time is calculated based on acceleration only
-            time = 2 * (2 * distance / acceleration) ** 0.5
-        else:
-            # Calculate time taken during the constant velocity phase
-            t_con = d_con / velocity_max
-            time = 2 * t_acc + t_con  # Total time
+def device_settings_maximum(
+    value: float | Decimal,
+    value_in_device_units: float,
+    stage: str,
+    to_real: Callable[[float | Decimal], float | Decimal],
+) -> float | Decimal | None:
+    """A velocity or acceleration maximum of ``AdvancedMotorLimits``, in real units.
 
-        return int(round(time * time_factor))
+    When Kinesis doesn't load the stage's settings from its settings file, as with
+    the device's own parameters and, depending on the device's earlier state, with
+    the stage already stored for the device, it reports the device's current
+    velocity and acceleration as the maxima, in device units, under the stage's
+    real units, and the members ending in
+    ``_DeviceUnit`` read 0 (Kinesis 1.14.60: a TST001 and the Kinesis Simulator,
+    ``VelocityMaximum`` 116736 for 0.25 mm/s). Converted, they bound the parameters
+    by what the device holds, rounded up to 4 significant digits, since Kinesis'
+    conversion loses the last digit (0.099999 for the device's 0.1 mm/s²).
+
+    Args:
+        value: The maximum Kinesis reports.
+        value_in_device_units: Its ``…_DeviceUnit`` counterpart.
+        stage: The stage loaded; 'Default' if none.
+        to_real: Converts device units to real units (the device's
+            ``UnitConverter``).
+
+    Returns:
+        ``value`` when Kinesis loaded the stage's limits; converted when it
+        reports the device's settings; ``None`` without a stage ('Default'),
+        where positions and velocities are in device units anyway.
+    """
+    if value == 0 or value_in_device_units != 0:
+        return value
+    if stage == "Default":
+        return None
+    real = Decimal(str(to_real(value)))
+    digits = 4 - real.adjusted() - 1
+    rounded = real.quantize(Decimal(1).scaleb(-digits), rounding=ROUND_CEILING)
+    return float(rounded) if isinstance(value, float) else rounded
+
+
+def wrap_degrees(position: float | Decimal) -> float | Decimal:
+    """``position`` in [0, 360), for ``float`` and ``Decimal`` alike.
+
+    ``Decimal`` keeps the dividend's sign in ``%`` (``Decimal('-10') % 360`` is
+    ``Decimal('-10')``), and a float just below 0 rounds to 360.0
+    (``-1e-17 % 360``).
+    """
+    wrapped = position % 360
+    if wrapped < 0:
+        wrapped += 360
+    if wrapped >= 360:
+        wrapped -= 360
+    return wrapped
+
+
+_STOP_AT_CLOSE_TIMEOUT_MS = 10_000
+"""How long ``close()`` waits for a moving motor to stop."""
+_STOP_PENDING_AT_CLOSE_TIMEOUT_MS = 1_000
+"""How long ``close()`` waits when only a motion of ours is pending.
+
+``Stop(Int32)`` on an idle motor waits its whole timeout and then raises
+``MoveTimeoutException`` (Kinesis Simulator, Kinesis 1.14.60), so this is short.
+"""
 
 
 class AxisNotHomedError(Exception):
-    """Exception raised when the axis is not homed."""
-    def __init__(self, message="The axis is not homed."):
-        super().__init__(message)
+    """A move was requested on a stage that must be homed first."""
 
 
-class AdvancedMotorLimits(ThorlabsObjectWrapper):
-    """
-    Manages advanced motor limits for Thorlabs stages.
+class RotationalStageValidator(DecimalNumbers):
+    """Positions of a stage that wraps at 360 deg: any value, taken modulo 360."""
 
-    Provides an interface to handle advanced motor limits
-    parameters such as acceleration and length maximum and minimum.
-
-    Attributes:
-        acceleration_unit: Parameter for getting the acceleration units.
-        acceleration_max: Parameter for getting the maximum acceleration.
-        length_unit: Parameter for getting the length units.
-        length_max: Parameter for getting the maximum travel length.
-        length_min: Parameter for getting the minimum travel length.
-        velocity_unit: Parameter for getting the velocity units.
-        velocity_max: Parameter for getting the maximum velocity.
-    """
-    def __init__(
-        self, 
-        parent,
-        name,
-        object_key: Optional[str] = 'AdvancedMotorLimits',
-        getter_name: Optional[str] = None,
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            'acceleration_unit',
-            get_cmd=lambda: self._get_thorlabs_attribute('AccelerationUnits'),
-            docstring='Gets the acceleration units.'
-        )
-
-        self.add_parameter(
-            'acceleration_max',
-            get_cmd=lambda: self._get_thorlabs_decimal('AccelerationMaximum'),
-            unit=self.acceleration_unit(),
-            docstring='Gets the maximum acceleration for the stage.'
-        )
-
-        self.add_parameter(
-            'length_unit',
-            get_cmd=lambda: self._get_thorlabs_attribute('LengthUnits'),
-            docstring='Gets the length units.'
-        )
-
-        self.add_parameter(
-            'length_max',
-            get_cmd=lambda: self._get_thorlabs_decimal('LengthMaximum'),
-            unit=self.length_unit(),
-            docstring='Gets the maximum travel for the stage.'
-        )
-
-        self.add_parameter(
-            'length_min',
-            get_cmd=lambda: self._get_thorlabs_decimal('LengthMinimum'),
-            unit=self.length_unit(),
-            docstring='Gets the minimum travel for the stage.'
-        )
-
-        self.add_parameter(
-            'velocity_unit',
-            get_cmd=lambda: self._get_thorlabs_attribute('VelocityUnits'),
-            docstring='Gets the velocity units.'
-        )
-
-        self.add_parameter(
-            'velocity_max',
-            get_cmd=lambda: self._get_thorlabs_decimal('AccelerationMaximum'),
-            unit=self.velocity_unit(),
-            docstring='Gets the maximum velocity for the stage.'
-        )
-
-
-class StepperStatus(StatusBase):
-    """
-    Represents the status of Thorlabs stepper motor stages.
-
-    Provides an interface for status parameters specific to
-    stepper motors like TSTxxx, BSCxxx, and MSTxxx.
-
-    Attributes:
-        limit_sw_bwd: Parameter indicating if the stage is at its backward limit.
-        limit_sw_fwd: Parameter indicating if the stage is at its forward limit.
-        limit_sw: Parameter indicating if the stage is at a software limit.
-        interlocked: Parameter indicating if the stage is interlocked.
-        motor_connected: Parameter indicating if the motor is connected.
-    """
-    def __init__(
-        self, parent, name,
-        object_key: Optional[str] = 'Status',
-        getter_name: Optional[str] = None,
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            "limit_sw_bwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtBackwardSWLimit'),
-            docstring = 'Is the stage at its backward limit.'
-        )
-
-        self.add_parameter(
-            "limit_sw_fwd",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtForwardSWLimit'),
-            docstring = 'Is the stage at its forward limit.'
-        )
-
-        self.add_parameter(
-            "limit_sw",
-            get_cmd=lambda: self._get_thorlabs_attribute('IsAtSWLimit'),
-            docstring = 'Is the stage at its software limit.'
-        )
-
-        self.add_parameter(
-            'interlocked',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsInterlocked'),
-            docstring = 'Is the stage interlocked.'
-        )
-
-        self.add_parameter(
-            'motor_connected',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsMotorConnected'),
-            docstring = 'Is the motor connected.'
-        )
-
-
-class DCStatus(StatusBase):
-    """
-    Represents the status of Thorlabs DC motor stages.
-
-    Provides an interface for status parameters specific to
-    DC motors like TDCxxx, TBDxxx, and BBDxxx.
-
-    Attributes:
-        error_current_limit: Parameter indicating if a current limit error has been triggered.
-        error: Parameter indicating if the stage is in an error state.
-        error_position: Parameter indicating if a position error is active.
-        settled: Parameter indicating if the stage is in a settled state.
-        tracking: Parameter indicating if tracking is enabled for the stage.
-    """
-    def __init__(
-        self,
-        parent: InstrumentBase,
-        name: str,
-        object_key: Optional[str] = 'Status',
-        getter_name: Optional[str] = None,
-        setter_name: Optional[str] = None,
-        **kwargs
-    ):
-        super().__init__(parent, name, object_key, getter_name, setter_name, **kwargs)
-
-        self.add_parameter(
-            'error_current_limit',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsCurrentLimitError'),
-            docstring = 'Has current Limit error been triggered.'
-        )
-
-        self.add_parameter(
-            'error_position',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsPositionError'),
-            docstring = 'Is position error active.'
-        )
-
-        self.add_parameter(
-            'settled',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsSettled'),
-            docstring = 'Is stage in a settled state.'
-        )
-
-        self.add_parameter(
-            'tracking',
-            get_cmd=lambda: self._get_thorlabs_attribute('IsTracking'),
-            docstring = 'Is tracking enabled for this stage.'
-        )
-
-
-class RotationalStageValidator(PyDecimalNumbers):
-    """
-    Validator for a rotational stage that wraps around, allowing values from a
-    given range and values that wrap around 360 degrees. For example, initializing
-    with (-4, 4) allows values from 356 to 360 and 0 to 4, considering a wrap at 360 degrees.
-    
-    Args:
-        min_value: Minimum allowed value in the non-wrap range.
-        max_value: Maximum allowed value in the non-wrap range.
-        wrap_at: The value at which the range wraps. For a standard rotational stage, this would be 360 degrees.
-    
-    Methods:
-        validate: Validates if a value is within the allowed range considering wrap-around.
-    """
-    def __init__(self, min_value: float, max_value: float, wrap_at: float = 360) -> None:
-        super().__init__(min_value, max_value)
-        self.wrap_at = wrap_at
-        self._valid_values = (min_value, max_value)  # This needs to be revised to provide valid values appropriately.
-
-    def validate(self, value: float, context: str = "") -> None:
-        """
-        Validates that the value is within the allowed range, considering the wrap-around.
-
-        Args:
-            value: The value to validate.
-            context: Additional context for validation error messages.
-        """
-        if not isinstance(value, self.validtypes):
-            raise TypeError(f"{value!r} is not a valid number type; {context}")
-
-        # Normalize the value to be within the 0 to wrap_at range
-        normalized_value = value % self.wrap_at
-
-        # Check if the value is within the wrapped range
-        if self._min_value < 0:
-            wrap_min = self.wrap_at + self._min_value
-            if not (wrap_min <= normalized_value <= self.wrap_at or 0 <= normalized_value <= self._max_value):
-                raise ValueError(f"{value!r} is invalid; {context}")
-        else:
-            if not (self._min_value <= normalized_value <= self._max_value):
-                raise ValueError(f"{value!r} is invalid; {context}")
+    def __init__(self) -> None:
+        """Nothing to set up beyond the base class."""
+        super().__init__()
 
     def __repr__(self) -> str:
-        return f"<RotationalStageValidator wrapping at {self.wrap_at} with range ({self._min_value}, {self._max_value})>"
+        """What the validator accepts."""
+        return "<RotationalStageValidator: any value, taken modulo 360>"
 
+
+class AdvancedMotorLimits(DotNetObjectModule):
+    """Travel and dynamic limits of the stage, and its units.
+
+    .NET: ``AdvancedMotorLimits``.
+    """
+
+    def __init__(
+        self, parent: GenericAdvancedMotorCLI, name: str = "advanced_motor_limits"
+    ) -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(
+            parent,
+            name,
+            dotnet_read_object=lambda: parent.dotnet_handle.AdvancedMotorLimits,
+        )
+        self.length_units: DotNetParameter = self.add_parameter(
+            "length_units",
+            parameter_class=DotNetParameter,
+            dotnet_property="LengthUnits",
+            docstring="Unit of positions and distances.",
+        )
+        """Unit of positions and distances."""
+        self.velocity_units: DotNetParameter = self.add_parameter(
+            "velocity_units",
+            parameter_class=DotNetParameter,
+            dotnet_property="VelocityUnits",
+            docstring="Unit of velocities.",
+        )
+        """Unit of velocities."""
+        self.acceleration_units: DotNetParameter = self.add_parameter(
+            "acceleration_units",
+            parameter_class=DotNetParameter,
+            dotnet_property="AccelerationUnits",
+            docstring="Unit of accelerations.",
+        )
+        """Unit of accelerations."""
+        self.length_minimum: DotNetParameter = self.add_parameter(
+            "length_minimum",
+            parameter_class=DotNetParameter,
+            dotnet_property="LengthMinimum",
+            unit=self.length_units(),
+            docstring="Minimum position.",
+        )
+        """Minimum position."""
+        self.length_maximum: DotNetParameter = self.add_parameter(
+            "length_maximum",
+            parameter_class=DotNetParameter,
+            dotnet_property="LengthMaximum",
+            unit=self.length_units(),
+            docstring="Maximum position.",
+        )
+        """Maximum position."""
+        self.velocity_maximum: DotNetParameter = self.add_parameter(
+            "velocity_maximum",
+            parameter_class=DotNetParameter,
+            dotnet_property="VelocityMaximum",
+            unit=self.velocity_units(),
+            get_parser=parent._device_settings_parser("Velocity"),
+            docstring="Maximum velocity. When Kinesis didn't load the stage's limits "
+            "(always with 'UseDeviceSettings', at times with the stored stage), the "
+            "device's current velocity, or None without a stage "
+            "(KinesisDeviceLimitsWarning).",
+        )
+        """Maximum velocity; the device's current one when Kinesis didn't load it."""
+        self.acceleration_maximum: DotNetParameter = self.add_parameter(
+            "acceleration_maximum",
+            parameter_class=DotNetParameter,
+            dotnet_property="AccelerationMaximum",
+            unit=self.acceleration_units(),
+            get_parser=parent._device_settings_parser("Acceleration"),
+            docstring="Maximum acceleration. When Kinesis didn't load the stage's "
+            "limits (always with 'UseDeviceSettings', at times with the stored "
+            "stage), the device's current acceleration, or None without a stage "
+            "(KinesisDeviceLimitsWarning).",
+        )
+        """Maximum acceleration; the device's own when Kinesis didn't load it."""
+
+
+class MotorStatus(DotNetObjectModule):
+    """Values of the motor's status object (a new snapshot per read).
+
+    The status flags are in the instrument's ``status_bits``; the object's ``Velocity``
+    (device units) is not exposed.
+
+    .NET: ``Status`` (``DCStatus``, ``StepperStatus``, ``KCubeDCStatus``, ...).
+    """
+
+    def __init__(self, parent: GenericAdvancedMotorCLI, name: str = "status") -> None:
+        """A submodule of ``parent``; arguments as in the class docstring."""
+        super().__init__(
+            parent, name, dotnet_read_object=lambda: parent.dotnet_handle.Status
+        )
+        if (
+            self._dotnet_bound_object().GetType().GetProperty("MotorCurrent")
+            is not None
+        ):
+            # .NET help: KCubeDCStatus.MotorCurrent ("the motor current in mA")
+            self.motor_current: DotNetParameter = self.add_parameter(
+                "motor_current",
+                parameter_class=DotNetParameter,
+                dotnet_property="MotorCurrent",
+                unit="mA",
+                max_val_age=0,
+                docstring="Motor current (0 if the controller does not report it).",
+            )
+            """Motor current (0 if the controller does not report it)."""
+
+
+class GenericAdvancedMotorCLI(GenericMotorCLI):
+    """A Kinesis motor in real-world units.
+
+    Position, homing, moves, and its settings (velocity, jog, homing, limit switches).
+
+    .NET: ``GenericAdvancedMotorCLI`` (interface ``IGenericAdvancedMotor``).
+    """
+
+    _dotnet_interface = "IGenericAdvancedMotor"
+    _needs_startup_mode = True
+    _integrated_stage_name: ClassVar[str | None] = None
+    """For devices with a built-in stage (e.g. the K10CR1): the Kinesis stage
+    name used when Kinesis has no stage configured."""
+    _stage: str = "Default"
+    """The stage loaded when connecting; 'Default' if none."""
+
+    def _device_settings_parser(
+        self, unit_type: str
+    ) -> Callable[[float | Decimal], float | Decimal | None]:
+        """``get_parser`` of a velocity or acceleration maximum.
+
+        See :func:`device_settings_maximum`.
+        """
+
+        def parse(value: float | Decimal) -> float | Decimal | None:
+            return device_settings_maximum(
+                value,
+                self._reported_maximum(f"{unit_type}Maximum_DeviceUnit"),
+                self._stage,
+                lambda raw: self._device_units_to_real(raw, unit_type),
+            )
+
+        return parse
+
+    def _device_units_to_real(
+        self, value: float | Decimal, unit_type: str
+    ) -> float | Decimal:
+        """``value`` in device units as a real ``unit_type``.
+
+        ``unit_type`` is 'Velocity' or 'Acceleration'; the device's
+        ``UnitConverter`` converts.
+        """
+        converter = self.dotnet_handle.UnitConverter
+        real = converter.DeviceUnitToReal(
+            to_dotnet_decimal(value), getattr(type(converter).UnitType, unit_type)
+        )
+        return from_dotnet_decimal(real, isinstance(value, float))
+
+    def _add_parameters(self) -> None:
+        super()._add_parameters()
+        self.advanced_motor_limits: AdvancedMotorLimits = self.add_submodule(
+            "advanced_motor_limits", AdvancedMotorLimits(self)
+        )
+        """Travel and dynamic limits of the stage, and its units."""
+        self.velocity_parameters: VelocityParameters = self.add_submodule(
+            "velocity_parameters", VelocityParameters(self)
+        )
+        """Velocity profile of moves."""
+        self.jog_parameters: JogParameters = self.add_submodule(
+            "jog_parameters", JogParameters(self)
+        )
+        """Jog settings."""
+        self.home_parameters: HomeParameters = self.add_submodule(
+            "home_parameters", HomeParameters(self)
+        )
+        """Homing settings."""
+        self.limit_switch_parameters: LimitSwitchParameters = self.add_submodule(
+            "limit_switch_parameters", LimitSwitchParameters(self)
+        )
+        """Limit switch settings."""
+        self.status: MotorStatus = self.add_submodule("status", MotorStatus(self))
+        """Values of the status object (flags: ``status_bits``)."""
+        length_units = self.advanced_motor_limits.length_units()
+
+        self.position: DotNetParameter = self.add_parameter(
+            "position",
+            parameter_class=DotNetParameter,
+            dotnet_property="Position",
+            dotnet_setter=self._set_position,
+            unit=length_units,
+            vals=self._position_validator(),
+            max_val_age=0,
+            docstring="Position of the stage. Setting it moves there; it blocks "
+            "until the move is done unless wait_for_movement is False (see also "
+            "move_to).",
+        )
+        """Position of the stage; setting it moves there (see ``move_to``)."""
+        self.wait_for_movement: Parameter = self.add_parameter(
+            "wait_for_movement",
+            parameter_class=Parameter,
+            set_cmd=None,
+            initial_cache_value=True,
+            vals=Bool(),
+            docstring="Whether setting position waits until the move is done.",
+        )
+        """Whether setting position waits until the move is done."""
+        self.backlash: DotNetParameter = self.add_parameter(
+            "backlash",
+            parameter_class=DotNetParameter,
+            dotnet_getter="GetBacklash",
+            dotnet_setter="SetBacklash",
+            unit=length_units,
+            docstring="Backlash distance.",
+        )
+        """Backlash distance."""
+        self.needs_homing: DotNetParameter = self.add_parameter(
+            "needs_homing",
+            parameter_class=DotNetParameter,
+            dotnet_property="NeedsHoming",
+            docstring="Whether the stage must be homed before moves.",
+        )
+        """Whether the stage must be homed before moves."""
+        self.can_home: DotNetParameter = self.add_parameter(
+            "can_home",
+            parameter_class=DotNetParameter,
+            dotnet_property="CanHome",
+            docstring="Whether the stage can be homed.",
+        )
+        """Whether the stage can be homed."""
+        self.actuator_name: Parameter = self.add_parameter(
+            "actuator_name",
+            get_cmd=lambda: self._stage,
+            set_cmd=False,
+            docstring="The stage loaded when connecting, as named in Kinesis; "
+            "'Default' if none (positions in a generic scaling). It scales every "
+            "position, so snapshots record it.",
+        )
+        """The stage loaded when connecting; 'Default' if none."""
+
+    def _configure_stage(self, serial_number: str, actuator_name: str | None) -> None:
+        """Load the stage configuration as ``startup_settings_mode`` says.
+
+        See :meth:`_load_stage`. Then warn if Kinesis reports the device's
+        settings as the velocity and acceleration maxima.
+
+        Warns:
+            KinesisDeviceLimitsWarning: See :func:`device_settings_maximum`.
+        """
+        self._stage = self._load_stage(serial_number, actuator_name)
+        maximum = self._reported_maximum("VelocityMaximum")
+        reported_raw = self._reported_maximum("VelocityMaximum_DeviceUnit") == 0
+        if self._stage != "Default" and maximum != 0 and reported_raw:
+            self._warn_device_limits()
+
+    def _load_stage(self, serial_number: str, actuator_name: str | None) -> str:
+        """Load the stage configuration as ``startup_settings_mode`` says.
+
+        Kinesis converts device units (encoder counts) to mm or degrees with the
+        stage's scaling. A stage stored in Kinesis for this device scales right
+        as loaded; a stage chosen here takes effect only with its settings
+        written to the device (``SetSettings``, working memory, not the EEPROM),
+        as in the Kinesis help's example. So the settings source decides
+        (:func:`stage_to_write`): the device's own parameters write nothing;
+        stored settings write the stage's settings, as the Kinesis application
+        does when it loads the device.
+
+        Returns:
+            The stage loaded; 'Default' if none.
+
+        Raises:
+            ValueError: ``actuator_name`` with the device's own parameters as
+                the source; or ``actuator_name`` is not a Kinesis stage name
+                (names are case-sensitive).
+
+        Warns:
+            UserWarning: See :func:`stage_to_write`.
+        """
+        device = self.dotnet_handle
+        startup_mode = self._startup_mode()  # raises if startup_settings_mode is None
+        configuration = device.LoadMotorConfiguration(serial_number, startup_mode)
+        configured = str(configuration.DeviceSettingsName)
+        source = settings_source(
+            str(startup_mode), str(configuration.WorkingSettingsLoadOption)
+        )
+        if actuator_name is not None and source == STORED_SETTINGS:
+            # before stage_to_write warns that it differs from the stored stage
+            self._check_stage_for_device(serial_number, actuator_name, actuator_name)
+        stage = stage_to_write(
+            source,
+            actuator_name,
+            configured,
+            self._integrated_stage_name,
+            f"{self.full_name} ({serial_number})",
+            self._no_stage_advice(),
+        )
+        if stage is None:
+            return configured
+        if stage != configured:
+            if actuator_name is None:  # the device's built-in stage
+                self._check_stage_for_device(serial_number, stage, actuator_name)
+            configuration.DeviceSettingsName = stage
+            # Its return value says nothing: on the TST001 it's False although the
+            # settings load. A name Kinesis can't load falls back to 'Default'
+            # (Kinesis Simulator, Kinesis 1.14.60), so the name read back decides.
+            configuration.UpdateCurrentConfiguration()
+            if str(configuration.DeviceSettingsName) != stage:
+                if actuator_name is None:  # the device's built-in stage
+                    raise ValueError(
+                        f"{self.full_name}: Kinesis can't load the built-in stage "
+                        f"{stage!r}; pass actuator_name, or set the stage in the "
+                        f"Kinesis application"
+                    )
+                close = [
+                    name
+                    for name in close_stage_names(
+                        self._kinesis_directory, self._device_type_id(), stage
+                    )
+                    if name != stage
+                ]
+                hint = (
+                    f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
+                )
+                raise ValueError(
+                    f"{self.full_name}: Kinesis can't load actuator_name {stage!r} "
+                    f"(stage names are case-sensitive){hint}; "
+                    f"{self._stages_hint()}"
+                )
+        # The three-argument form, as in Thorlabs' examples: it also updates the
+        # sequencer's actors. True: to the device; False: not to its EEPROM.
+        device.SetSettings(device.MotorDeviceSettings, True, False)
+        time.sleep(0.5)
+        return stage
+
+    def _warn_device_limits(self) -> None:
+        """Warn that the device's current velocity and acceleration bound them."""
+        limits = self.dotnet_handle.AdvancedMotorLimits
+        velocity, acceleration = (
+            self._device_settings_parser(unit_type)(
+                self._reported_maximum(f"{unit_type}Maximum")
+            )
+            for unit_type in ("Velocity", "Acceleration")
+        )
+        warn_at_caller(
+            f"{self.full_name}: Kinesis didn't load the limits of {self._stage!r}; "
+            f"it reports the device's current velocity and acceleration as the "
+            f"maxima instead, so max_velocity and acceleration are bounded by "
+            f"{velocity} {limits.VelocityUnits} and {acceleration} "
+            f"{limits.AccelerationUnits}. "
+            f"{type(getattr(self, 'root_instrument', self)).__name__}"
+            f".available_stages() gives the stage's limits.",
+            KinesisDeviceLimitsWarning,
+        )
+
+    def _reported_maximum(self, member: str) -> float:
+        """A maximum of ``AdvancedMotorLimits`` as Kinesis reports it.
+
+        ``Decimal`` in real units, or ``Int32`` for the members in device units.
+        """
+        value = getattr(self.dotnet_handle.AdvancedMotorLimits, member)
+        if isinstance(value, int | float):
+            return float(value)
+        return float(from_dotnet_decimal(value))
+
+    def _no_stage_advice(self) -> str | None:
+        """What to do when no stage is known, for this device; None: the default."""
+        return None
+
+    def _stage_maximum(self, unit_type: str) -> float | None:
+        """The stage's velocity or acceleration maximum, if Kinesis loaded it.
+
+        ``None`` when ``advanced_motor_limits`` holds the device's own settings
+        instead (see :func:`device_settings_maximum`), or nothing.
+        """
+        value = self._reported_maximum(f"{unit_type}Maximum")
+        loaded = self._reported_maximum(f"{unit_type}Maximum_DeviceUnit") != 0
+        return value if loaded and value != 0 else None
+
+    def _check_stage_for_device(
+        self, serial_number: str, stage: str, actuator_name: str | None
+    ) -> None:
+        """Refuse a stage Kinesis doesn't list for this device type.
+
+        Kinesis loads any stage's settings into any motor controller, e.g. a DC
+        servo stage's into a TST001 stepper, with its phase powers (Kinesis
+        Simulator, Kinesis 1.14.60). Stages added in Kinesis' custom settings file
+        aren't listed and are refused too. Skipped when the list can't be read.
+
+        Raises:
+            ValueError: ``stage`` isn't in the device type's list.
+        """
+        device_type = serial_number[:2]
+        known = stage_names(self._kinesis_directory, device_type)
+        if not known or stage in known:
+            return
+        close = close_stage_names(self._kinesis_directory, device_type, stage)
+        hint = f"; did you mean {' or '.join(map(repr, close))}?" if close else ""
+        what = "actuator_name" if actuator_name is not None else "the stage"
+        raise ValueError(
+            f"{self.full_name}: {what} {stage!r} is not a stage Kinesis lists for "
+            f"this device (type {device_type}; names are "
+            f"case-sensitive){hint}; {self._stages_hint()}"
+        )
+
+    def _stages_hint(self) -> str:
+        """Where the stage names are listed, for error messages."""
+        # The instrument's class: a channel (BSC20x) has no available_stages().
+        instrument = getattr(self, "root_instrument", self)
+        return f"{type(instrument).__name__}.available_stages() lists them"
+
+    def _position_validator(self) -> DecimalNumbers:
+        mode = self.motor_position_limits.mode()
+        if mode == "RotationalRange":
+            return RotationalStageValidator()
+        if mode == "RotationalUnlimited":
+            return DecimalNumbers()
+        limits = self.advanced_motor_limits
+        return decimal_numbers_within(limits.length_minimum(), limits.length_maximum())
+
+    def _set_position(self, position: float | Decimal) -> None:
+        self.move_to(position, block=self.wait_for_movement())
+
+    def _check_homed(self) -> None:
+        device = self.dotnet_handle
+        homed = int(device.GetStatusBits()) & self._status_bits_type["HOMED"]
+        if device.NeedsHoming and not homed:
+            raise AxisNotHomedError("The stage must be homed first (home()).")
+
+    def _motor_direction(self, direction: str) -> Any:
+        if direction not in _DIRECTIONS:
+            raise ValueError(
+                f"direction must be one of {list(_DIRECTIONS)}, got {direction!r}"
+            )
+        from Thorlabs.MotionControl.GenericMotorCLI import MotorDirection
+
+        return getattr(MotorDirection, _DIRECTIONS[direction])
+
+    def move_to(
+        self,
+        position: float | Decimal,
+        block: bool = True,
+        timeout: float | None = None,
+    ) -> Motion:
+        """Move to ``position``.
+
+        Args:
+            position: Target position (in ``position.unit``). Rotational
+                stages take it modulo 360.
+            block: Wait until the move is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many
+                seconds (the move continues; ``stop()`` ends it).
+
+        Returns:
+            The motion; done when the move has completed.
+
+        Raises:
+            AxisNotHomedError: The stage must be homed first.
+        """
+        self.position.validate(position)
+        self._check_homed()
+        if isinstance(self.position.vals, RotationalStageValidator):
+            position = wrap_degrees(position)
+        device = self.dotnet_handle
+        return self._start_motion(
+            f"move_to({position})",
+            lambda done: device.MoveTo(to_dotnet_decimal(position), done),
+            block,
+            timeout,
+        )
+
+    def move_by(
+        self, distance: float, block: bool = True, timeout: float | None = None
+    ) -> Motion:
+        """Move by ``distance`` (negative: reverse); arguments as :meth:`move_to`."""
+        self._check_homed()
+        device = self.dotnet_handle
+        if distance == 0:
+            motion = Motion("move_by(0)")
+            motion.set_result(None)
+            return motion
+        direction = self._motor_direction("forward" if distance > 0 else "reverse")
+        return self._start_motion(
+            f"move_by({distance})",
+            lambda done: device.MoveRelative(
+                direction, to_dotnet_decimal(abs(distance)), done
+            ),
+            block,
+            timeout,
+        )
+
+    def home(self, block: bool = True, timeout: float | None = None) -> Motion:
+        """Home the stage; arguments as :meth:`move_to`."""
+        device = self.dotnet_handle
+        return self._start_motion("home()", device.Home, block, timeout)
+
+    def jog(
+        self,
+        direction: str = "forward",
+        block: bool = True,
+        timeout: float | None = None,
+    ) -> Motion:
+        """Jog in ``direction`` ('forward' or 'reverse') with ``jog_parameters``.
+
+        Blocks only in 'SingleStep' jog mode; continuous jogs run until
+        ``stop()``.
+        """
+        device = self.dotnet_handle
+        dotnet_direction = self._motor_direction(direction)
+        single_step = self.jog_parameters.jog_mode() == "SingleStep"
+        return self._start_motion(
+            f"jog({direction!r})",
+            lambda done: device.MoveJog(dotnet_direction, done),
+            block and single_step,
+            timeout,
+        )
+
+    def move_continuous(self, direction: str = "forward") -> Motion:
+        """Move continuously in ``direction`` until ``stop()`` (or a limit).
+
+        ``direction`` is 'forward' or 'reverse'. The returned motion fails with
+        ``MotionStopped`` when stopped, and completes with None once the motor
+        has stopped by itself for ``_idle_limit_s``, as at a limit: Kinesis has no
+        callback for it.
+        """
+        self._check_homed()
+        device = self.dotnet_handle
+        dotnet_direction = self._motor_direction(direction)
+        motion = Motion(f"move_continuous({direction!r})")
+        with self._motions_lock:
+            self._motions.add(motion)
+        try:
+            motion.command_id = int(device.MoveContinuous(dotnet_direction))
+        except Exception:
+            with self._motions_lock:
+                self._motions.discard(motion)
+            raise
+        self._end_when_idle(motion)
+        return motion
+
+    def stop(
+        self, immediate: bool = False, block: bool = True, timeout: float | None = None
+    ) -> None:
+        """Stop the motor; pending motions fail with ``MotionStopped``.
+
+        Args:
+            immediate: Stop at once (may lose track of the position) instead
+                of decelerating with the velocity profile.
+            block: Wait until a profiled stop is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many seconds.
+        """
+        device = self.dotnet_handle
+        stopping = None
+        if immediate:
+            device.StopImmediate()
+        else:
+            stopping = self._start_motion(
+                "stop()", device.Stop, block=False, timeout=None, track=False
+            )
+        self._fail_pending_motions("was stopped")
+        if stopping is not None and block:
+            # Kinesis calls back only if something moved; the status lags by
+            # up to one polling period, so idle or disabled count after two.
+            settle = 2 * self._polling_rate_ms / 1000
+            idle = idle_for(settle, self)
+            disabled = self._disabled_for(settle)
+            self._wait_for_motion(
+                stopping, timeout, lambda: disabled() or idle(), watch=False
+            )
+
+    def _shut_down_device(self, device: Any) -> None:
+        # Disconnecting doesn't stop the motor: a move went on to its target after
+        # close() (TST001, hardware test). A profiled stop first, waiting for it.
+        try:
+            if bool(device.Status.IsInMotion):
+                device.Stop(_STOP_AT_CLOSE_TIMEOUT_MS)
+            elif getattr(self, "_motions", None):
+                # The status shows a move only one polling period after its start;
+                # Stop then ends it at once (Kinesis Simulator). If the motor was
+                # idle after all, Stop raises when its short wait runs out.
+                with contextlib.suppress(Exception):
+                    device.Stop(_STOP_PENDING_AT_CLOSE_TIMEOUT_MS)
+        except Exception:
+            self.log.exception("Failed to stop the motor before disconnecting")
+        finally:  # also on Ctrl+C during the wait: polling stops, it disconnects
+            super()._shut_down_device(device)
+
+    def _stop_immediately(self) -> None:
+        self.stop(immediate=True, block=False)
