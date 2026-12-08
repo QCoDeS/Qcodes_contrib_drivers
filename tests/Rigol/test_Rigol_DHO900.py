@@ -5,6 +5,7 @@ returns one 1000-point waveform block for every channel: four periods of a 1 V s
 """
 
 import math
+import time
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import pyvisa
 
 from qcodes_contrib_drivers.drivers.Rigol.Rigol_DHO900 import (
     MEASUREMENT_ITEMS,
+    MemoryNotReadableError,
     RigolDHO900,
     RigolDHO900FrequencyResponse,
     RigolDHO900Waveform,
@@ -289,3 +291,140 @@ def test_math_fft_refused_when_off_or_not_an_fft(dho):
     dho.ch1.enabled(False)
     with pytest.raises(RuntimeError, match="source channel ch1 is off"):
         dho.math1.fft()
+
+
+def sleeps_recorded(monkeypatch):
+    """The durations passed to time.sleep from now on, without sleeping."""
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    return sleeps
+
+
+def mode_changes(sent):
+    return [cmd for cmd in sent if cmd.startswith(":WAVeform:MODE")]
+
+
+def test_waveform_read_refuses_an_fft_source(dho):
+    """The preamble of an FFT describes neither its levels nor its frequency axis."""
+    with pytest.raises(ValueError, match=r"read it with math1\.fft\(\)"):
+        dho.waveform.read("math1")
+    with pytest.raises(ValueError, match="FFT"):
+        dho.waveform.preamble("math1")
+    dho.math1.operator("add")
+    assert dho.waveform.read("math1").shape == (1000,)
+
+
+def test_turning_on_a_math_channel_delays_the_next_digitize(dho, monkeypatch):
+    """Turning on an FFT turns its source channel on: digitize() allows for the
+    reconfiguration as after a change of the channels."""
+    dho.arming_time = 0.0
+    poll = 1e-3
+    sleeps = sleeps_recorded(monkeypatch)
+
+    def settling():
+        """The sleeps other than those between the polls of the trigger status."""
+        return [s for s in sleeps if s != poll]
+
+    dho.digitize(timeout=2, poll_interval=poll)
+    assert settling() == []
+    dho.math1.enabled(False)
+    dho.math1.enabled(True)
+    dho.digitize(timeout=2, poll_interval=poll)
+    assert settling() == [pytest.approx(dho.channel_settling, abs=0.1)]
+
+
+def test_a_change_of_the_fft_unit_waits_only_while_the_math_channel_is_on(
+    dho, monkeypatch
+):
+    m = dho.math1
+    dho.fft_unit_settling = 0.25
+    sleeps = sleeps_recorded(monkeypatch)
+    m.fft_unit("vrms")
+    assert sleeps == [0.25] and m.fft.unit == "V"
+    m.fft_unit("vrms")  # unchanged
+    assert sleeps == [0.25]
+    m.enabled(False)
+    m.fft_unit("db")
+    assert sleeps == [0.25] and m.fft.unit == "dBV"
+
+
+def blocks(monkeypatch, *replies):
+    """Make query_block return replies in turn (a callable receives the real block),
+    then the real blocks."""
+    query = RigolDHO900.query_block
+    queue = list(replies)
+
+    def replying(self, command, datatype):
+        block = query(self, command, datatype)
+        if not queue:
+            return block
+        reply = queue.pop(0)
+        return reply(block) if callable(reply) else reply
+
+    monkeypatch.setattr(RigolDHO900, "query_block", replying)
+
+
+EMPTY = np.empty(0, dtype=np.uint16)
+
+
+def test_fft_read_restores_the_readout_after_an_empty_block(dho, monkeypatch):
+    expected = dho.math1.fft()
+    blocks(monkeypatch, EMPTY)
+    sent = commands_sent(monkeypatch)
+    assert np.array_equal(dho.math1.fft(), expected)
+    assert mode_changes(sent) == [":WAVeform:MODE RAW", ":WAVeform:MODE NORM"]
+
+
+def test_fft_read_refused_after_two_empty_blocks(dho, monkeypatch):
+    blocks(monkeypatch, EMPTY, EMPTY)
+    sent = commands_sent(monkeypatch)
+    with pytest.raises(RuntimeError, match="no samples"):
+        dho.math1.fft()
+    # the readout is restored after each empty block, also before the error
+    assert mode_changes(sent) == [":WAVeform:MODE RAW", ":WAVeform:MODE NORM"] * 2
+
+
+def test_fft_read_refuses_a_block_of_another_length(dho, monkeypatch):
+    blocks(monkeypatch, lambda block: block[:999])
+    with pytest.raises(RuntimeError, match="999 points received instead of 1000"):
+        dho.math1.fft()
+
+
+@pytest.mark.parametrize("status, state", [
+    ("WAIT", "waiting for the trigger"),
+    ("RUN", "acquisition running"),
+])
+def test_memory_read_refused_while_armed_or_running(dho, monkeypatch, status, state):
+    dho.waveform.mode("raw")
+    ask = RigolDHO900.ask
+    replies = {
+        ":TRIGger:STATus?": status,
+        # type 2: a raw read of the memory
+        ":WAVeform:PREamble?": "1,2,1000,1,1E-6,-5E-4,0,1.5625E-04,-16063,32768",
+    }
+    monkeypatch.setattr(RigolDHO900, "ask",
+                        lambda self, cmd: replies.get(cmd) or ask(self, cmd))
+    with pytest.raises(MemoryNotReadableError, match=state):
+        dho.ch1.trace()
+
+
+def test_memory_read_refused_after_a_change_of_the_channels(dho):
+    """A channel turned on after the acquisition moves the memory of the others."""
+    dho.arming_time = 0.0
+    dho.waveform.mode("raw")
+    dho.digitize(timeout=2)
+    assert dho.ch1.trace().shape == (1000,)
+    dho.ch2.enabled(True)
+    with pytest.raises(RuntimeError, match="acquire again"):
+        dho.ch1.trace()
+
+
+def test_fft_resolution_is_nan_without_a_stated_resolution(dho):
+    assert math.isnan(dho.math2.fft_resolution())  # its window title states no RBW
+
+
+def test_points_with_every_channel_off_reads_the_preamble_of_ch1(dho, monkeypatch):
+    dho.ch1.enabled(False)
+    sent = commands_sent(monkeypatch)
+    assert dho.waveform.points() == 1000
+    assert ":WAVeform:SOURce CHANnel1" in sent
