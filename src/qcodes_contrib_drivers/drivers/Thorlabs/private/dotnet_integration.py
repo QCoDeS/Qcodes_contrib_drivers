@@ -510,6 +510,19 @@ class DotNetParameterWithSetpoints(DotNetParameterMixin, ParameterWithSetpoints)
     """A ``ParameterWithSetpoints`` bound to a .NET member."""
 
 
+# qcodes' ParameterMixin appends the base class's and the mixins' docstrings to a
+# subclass's, with an indented line before an unindented one, which Sphinx's
+# docs build rejects. Keep the classes' own docstrings until a qcodes release
+# fixes it.
+DotNetParameter.__doc__ = (
+    "A ``Parameter`` bound to a .NET member (see :class:`DotNetParameterMixin`)."
+)
+DotNetParameterWithSetpoints.__doc__ = (
+    "A ``ParameterWithSetpoints`` bound to a .NET member "
+    "(see :class:`DotNetParameterMixin`)."
+)
+
+
 class DotNetObjectModule(InstrumentModule):
     """Submodule for one .NET object, read again on every access.
 
