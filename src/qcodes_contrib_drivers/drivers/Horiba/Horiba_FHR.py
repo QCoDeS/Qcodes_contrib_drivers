@@ -6,14 +6,21 @@ import ctypes
 import os
 import pathlib
 import sys
+from functools import cached_property
 from typing import Any, Dict, Mapping, cast
 
-from qcodes.parameters import DelegateParameter, Parameter
 from qcodes import validators
 from qcodes.instrument import (ChannelList, Instrument, InstrumentBase,
                                InstrumentChannel)
-from qcodes_contrib_drivers.drivers.Horiba.private.fhr_client import FHRClient
+from qcodes.parameters import DelegateParameter, Parameter
 from typing_extensions import Literal
+
+from qcodes_contrib_drivers.drivers.Horiba.private.fhr_client import FHRClient
+
+if sys.version_info >= (3, 13):
+    from warnings import deprecated
+else:
+    from typing_extensions import deprecated
 
 
 class SpeError(Exception):
@@ -41,6 +48,21 @@ class Dispatcher:
         if code != 0:
             raise SpeError(self._ERROR_CODES.get(code))
 
+def _get_int_or_raise(section: configparser.SectionProxy, attr: str) -> int:
+    """Get an int from a value or raise a TypeError."""
+    val = section.getint(attr)
+    if val is None:
+        raise TypeError(f"Value for '{attr}' in section '{section.name}' "
+                        "is not an integer.")
+    return val
+
+def _get_bool_or_raise(section: configparser.SectionProxy, attr: str) -> bool:
+    """Get an int from a value or raise a TypeError."""
+    val = section.getboolean(attr)
+    if val is None:
+        raise TypeError(f"Value for '{attr}' in section '{section.name}' "
+                        "is not an boolean.")
+    return val
 
 class PortChannel(Dispatcher, InstrumentChannel):
     """Manages instrument communication."""
@@ -223,6 +245,14 @@ class PrecisionMotorChannel(MotorChannel, metaclass=abc.ABCMeta):
         self._step = step
         self.position.unit = self.unit
 
+    def stop(self):
+        """Stop motor."""
+        code, _ = self.cli.SpeCommand(self.handle,
+                                      f'{self.type()}{self.motor}', 'Stop')
+        if code == 7:
+            return
+        self.error_check(code)
+
     def _get_position(self) -> int:
         """Get current position. The result depends on 'Step' value
         similar to "SetPosition" parameter value."""
@@ -254,24 +284,25 @@ class DCChannel(MotorChannel):
 
 
 class SlitChannel(PrecisionMotorChannel):
-    """Handles the linear slit motors of the device."""
+    """Handles the linear slit motors of the device.
+
+    Call :meth:`init` to initialize the motor to the given offset. After
+    this, the position will be relative to this offset.
+    """
 
     def __init__(self, parent: InstrumentBase, name: str, cli, handle,
                  motor: int, min_value: int = 0, max_value: int = sys.maxsize,
                  offset: int = 0, metadata: Mapping[Any, Any] | None = None,
                  label: str | None = None):
         label = label or f'Slit {motor}'
-        super().__init__(parent, name, cli, handle, motor, min_value + offset,
-                         max_value + offset, offset, metadata, label)
+        super().__init__(parent, name, cli, handle, motor, min_value,
+                         max_value, offset, metadata, label)
 
-        self._offset = offset
-        self.add_parameter('width',
-                           parameter_class=DelegateParameter,
-                           source=self.position,
-                           label=f'{label} width',
-                           vals=validators.Numbers(min_value, max_value),
-                           offset=self._offset,
-                           docstring="Actual slit opening width")
+    @property
+    @deprecated('Use position instead')
+    def width(self) -> DelegateParameter:
+        return DelegateParameter('width', source=self.position)
+
 
     @property
     def unit(self) -> str:
@@ -384,7 +415,7 @@ class HoribaFHR(Instrument):
     def __init__(
             self, name: str,
             dll_dir: str | os.PathLike | pathlib.Path,
-            config_file: str | os.PathLike | pathlib.Path,
+            config_file: str  | pathlib.Path,
             dc_val_mappings: Dict[int, Dict[str, Literal[0, 1]] | None] = {},
             metadata: Mapping[Any, Any] | None = None,
             label: str | None = None
@@ -419,10 +450,10 @@ class HoribaFHR(Instrument):
                 # This relies on Port being the first section because otherwise
                 # communication with the device will fail.
                 port = PortChannel(self, 'port', self.cli, self.handle,
-                                   section.getint('ComPort'))
+                                   _get_int_or_raise(section, 'ComPort'))
                 port.open.set(True)
-                port.set_baud_rate(section.getint('Baudrate'))
-                port.set_timeout(section.getint('Timeout'))
+                port.set_baud_rate(_get_int_or_raise(section,'Baudrate'))
+                port.set_timeout(_get_int_or_raise(section, 'Timeout'))
                 port.config = dict(section)
             elif name.startswith('Grating'):
                 # Grating1, Grating2, etc
@@ -435,24 +466,28 @@ class HoribaFHR(Instrument):
                     self.handle,
                     motor=int(name[-1]),
                     # TODO: this assumes MotorStepUnit to be != 1
-                    min_value=section.getint('MinNm')*1000,  # pm
-                    max_value=section.getint('MaxNm')*1000,
-                    offset=section.getint('Offset'),  # motor steps
+                    min_value=_get_int_or_raise(section, 'MinNm')*1000,  # pm
+                    max_value=_get_int_or_raise(section, 'MaxNm')*1000,
+                    offset=_get_int_or_raise(section, 'Offset'),  # motor steps
                     label=section['Name'],
                     metadata={'Coefficient of linearity': section.getfloat(
                         'CoefficientOfLinearity'
                     )}
                 )
-                grating.set_id(section.getint('AddrAxe'))
+                grating.set_id(_get_int_or_raise(section, 'AddrAxe'))
+
+                # For whatever reason these parameters are in the
+                # Spectrometer section...
+                spectrometer_config = self.config['Spectrometer']
+
                 grating.set_setup(
-                    # For whatever reason these parameters are in the
-                    # Spectrometer section...
-                    min_speed=self.config['Spectrometer'].getint('SpeedMin'),
-                    max_speed=self.config['Spectrometer'].getint('SpeedMax'),
-                    ramp=self.config['Spectrometer'].getint('Acceleration'),
-                    backlash=self.config['Spectrometer'].getint('Backlash'),
-                    step=self.config['Spectrometer'].getint('MotorStepUnit'),
-                    reverse=self.config['Spectrometer'].getboolean('Reverse')
+
+                    min_speed=_get_int_or_raise(spectrometer_config, 'SpeedMin'),
+                    max_speed=_get_int_or_raise(spectrometer_config, 'SpeedMax'),
+                    ramp=_get_int_or_raise(spectrometer_config, 'Acceleration'),
+                    backlash=_get_int_or_raise(spectrometer_config, 'Backlash'),
+                    step=_get_int_or_raise(spectrometer_config, 'MotorStepUnit'),
+                    reverse=_get_bool_or_raise(spectrometer_config,'Reverse')
                 )
                 # Hardcoded since it is not present in my ini file.
                 # Taken from 'SDK FHR Express -additional informations-.pdf'
@@ -475,21 +510,21 @@ class HoribaFHR(Instrument):
                     motor=int(name[-1]),
                     # min_value and max_value are used for the slit width,
                     # not absolute position.
-                    min_value=section.getint('Minum'),
-                    max_value=section.getint('Maxum'),
-                    offset=section.getint('Offset'),
+                    min_value=_get_int_or_raise(section,'Minum'),
+                    max_value=_get_int_or_raise(section,'Maxum'),
+                    offset=_get_int_or_raise(section,'Offset'),
                     label=section['Name'],
                     metadata={'Coefficient of linearity': section.getfloat(
                         'CoefficientOfLinearity'
                     )}
                 )
-                slit.set_id(section.getint('AddrAxe'))
-                slit.set_setup(min_speed=section.getint('SpeedMin'),
-                               max_speed=section.getint('SpeedMax'),
-                               ramp=section.getint('Acceleration'),
-                               backlash=section.getint('Backlash'),
-                               step=section.getint('MotorStepUnit'),
-                               reverse=section.getboolean('Reverse'))
+                slit.set_id(_get_int_or_raise(section,'AddrAxe'))
+                slit.set_setup(min_speed=_get_int_or_raise(section,'SpeedMin'),
+                               max_speed=_get_int_or_raise(section,'SpeedMax'),
+                               ramp=_get_int_or_raise(section,'Acceleration'),
+                               backlash=_get_int_or_raise(section,'Backlash'),
+                               step=_get_int_or_raise(section,'MotorStepUnit'),
+                               reverse=_get_bool_or_raise(section, 'Reverse'))
                 slit.config = dict(section)
                 slits.append(slit)
             elif name.startswith('Mirror'):
@@ -505,7 +540,7 @@ class HoribaFHR(Instrument):
                     metadata={'Delay (ms)': section.getint('Delayms'),
                               'Duty cycle (%)': section.getint('DutyCycle%')}
                 )
-                mirror.set_id(section.getint('AddrAxe'))
+                mirror.set_id(_get_int_or_raise(section,'AddrAxe'))
                 mirror.config = dict(section)
                 mirrors.append(mirror)
 
