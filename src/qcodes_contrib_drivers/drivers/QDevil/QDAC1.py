@@ -849,7 +849,7 @@ class QDac(VisaInstrument):
         """
         self.visa_handle.write('version')
         LOG.info('Connected to QDAC on {}, {}'.format(
-                                    self._address, self.visa_handle.read()))
+                                    self.address, self.visa_handle.read()))
 
     def _get_firmware_version(self) -> float:
         """
