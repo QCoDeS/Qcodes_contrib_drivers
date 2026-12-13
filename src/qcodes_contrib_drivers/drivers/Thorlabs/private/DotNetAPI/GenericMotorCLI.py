@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import InvalidStateError
 from enum import STRICT, IntFlag
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 from ..dotnet_integration import DotNetObjectModule, DotNetParameter
 from ..int_flag_parsers import create_int_flag_parsers
@@ -109,36 +109,38 @@ class LimitsData(DotNetObjectModule):
     def __init__(
         self, parent: GenericMotorCLI, name: str = "motor_position_limits"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(
             parent,
             name,
             dotnet_read_object=lambda: parent.dotnet_handle.MotorPositionLimits,
         )
-        self.mode: DotNetParameter = self.add_parameter(
+        self.mode: DotNetParameter[str, Self] = self.add_parameter(
             "mode",
             parameter_class=DotNetParameter,
             dotnet_property="Mode",
             docstring="Travel mode: 'LinearRange', 'RotationalUnlimited' or "
             "'RotationalRange' (wraps at 360 deg).",
         )
-        """Travel mode: 'LinearRange', 'RotationalUnlimited' or 'RotationalRange'."""
-        self.direction: DotNetParameter = self.add_parameter(
+        """Travel mode, 'LinearRange', 'RotationalUnlimited' or 'RotationalRange'."""
+        self.direction: DotNetParameter[str, Self] = self.add_parameter(
             "direction",
             parameter_class=DotNetParameter,
             dotnet_property="Direction",
             docstring="Direction of rotational moves, e.g. 'Quickest'.",
         )
         """Direction of rotational moves, e.g. 'Quickest'."""
-        self.limits_software_approach_policy: DotNetParameter = self.add_parameter(
-            "limits_software_approach_policy",
-            parameter_class=DotNetParameter,
-            dotnet_property="LimitsSoftwareApproachPolicy",
-            docstring="How moves beyond the software limits are handled.",
+        self.limits_software_approach_policy: DotNetParameter[str, Self] = (
+            self.add_parameter(
+                "limits_software_approach_policy",
+                parameter_class=DotNetParameter,
+                dotnet_property="LimitsSoftwareApproachPolicy",
+                docstring="How moves beyond the software limits are handled.",
+            )
         )
         """How moves beyond the software limits are handled."""
         # .NET help: LimitsData.MinValue, MaxValue ("in Device Units")
-        self.min_value: DotNetParameter = self.add_parameter(
+        self.min_value: DotNetParameter[int, Self] = self.add_parameter(
             "min_value",
             parameter_class=DotNetParameter,
             dotnet_property="MinValue",
@@ -146,7 +148,7 @@ class LimitsData(DotNetObjectModule):
             "position).",
         )
         """Minimum position (device units; for flippers the first position)."""
-        self.max_value: DotNetParameter = self.add_parameter(
+        self.max_value: DotNetParameter[int, Self] = self.add_parameter(
             "max_value",
             parameter_class=DotNetParameter,
             dotnet_property="MaxValue",
@@ -175,23 +177,34 @@ class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
     polling period) and any settling before the callback.
     """
 
+    motor_position_limits: LimitsData
+    """Limits and travel mode of the motor."""
+    state: DotNetParameter[str, Self]
+    """Motor state, e.g. 'Idle', 'Moving', 'Homing'."""
+    status_bits: DotNetParameter[list[str], Self]
+    """Status bits as a list of names, e.g. ``['HOMED', 'CHANNEL_ENABLED']``."""
+    enabled: DotNetParameter[bool, Self]
+    """Whether the motor is enabled (powered)."""
+    initializing: DotNetParameter[bool, Self]
+    """Whether the motor is initializing."""
+    terminated: DotNetParameter[bool, Self]
+    """Whether the motor has been shut down."""
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
         self._motions: set[Motion] = set()
         self._motions_lock = threading.Lock()
-        self.motor_position_limits: LimitsData = self.add_submodule(
+        self.motor_position_limits = self.add_submodule(
             "motor_position_limits", LimitsData(self)
         )
-        """Limits and travel mode of the motor."""
-        self.state: DotNetParameter = self.add_parameter(
+        self.state = self.add_parameter(
             "state",
             parameter_class=DotNetParameter,
             dotnet_property="State",
             max_val_age=0,
             docstring="Motor state, e.g. 'Idle', 'Moving', 'Homing'.",
         )
-        """Motor state, e.g. 'Idle', 'Moving', 'Homing'."""
-        self.status_bits: DotNetParameter = self.add_parameter(
+        self.status_bits = self.add_parameter(
             "status_bits",
             parameter_class=DotNetParameter,
             dotnet_getter="GetStatusBits",
@@ -200,8 +213,7 @@ class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
             "['HOMED', 'CHANNEL_ENABLED'].",
             **create_int_flag_parsers(self._status_bits_type),
         )
-        """Status bits as a list of names, e.g. ``['HOMED', 'CHANNEL_ENABLED']``."""
-        self.enabled: DotNetParameter = self.add_parameter(
+        self.enabled = self.add_parameter(
             "enabled",
             parameter_class=DotNetParameter,
             dotnet_property="IsEnabled",
@@ -211,23 +223,20 @@ class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
             max_val_age=0,
             docstring="Whether the motor is enabled (powered).",
         )
-        """Whether the motor is enabled (powered)."""
-        self.initializing: DotNetParameter = self.add_parameter(
+        self.initializing = self.add_parameter(
             "initializing",
             parameter_class=DotNetParameter,
             dotnet_property="Initializing",
             max_val_age=0,
             docstring="Whether the motor is initializing.",
         )
-        """Whether the motor is initializing."""
-        self.terminated: DotNetParameter = self.add_parameter(
+        self.terminated = self.add_parameter(
             "terminated",
             parameter_class=DotNetParameter,
             dotnet_property="Terminated",
             max_val_age=0,
             docstring="Whether the motor has been shut down.",
         )
-        """Whether the motor has been shut down."""
 
     def is_moving(self) -> bool:
         """Whether the motor is moving, homing or jogging (``Status.IsInMotion``).
@@ -242,6 +251,9 @@ class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
         Kinesis checks the polled status before each motion command, so a move
         right after ``EnableDevice()`` would fail with ``DeviceNotEnabledException``.
 
+        Args:
+            timeout_s: How long to wait for the report, in seconds.
+
         Raises:
             TimeoutError: Not reported enabled within ``timeout_s`` seconds.
         """
@@ -254,6 +266,9 @@ class GenericMotorCLI(IGenericCoreDeviceCLI, IGenericDeviceCLI):
         Pending motions fail with ``MotionStopped``; a motion ended this way gets
         no completion callback. Kinesis reports the change on its next status
         poll, so without the wait ``enabled()`` would still read True.
+
+        Args:
+            timeout_s: How long to wait for the report, in seconds.
 
         Raises:
             TimeoutError: Not reported disabled within ``timeout_s`` seconds.

@@ -13,7 +13,7 @@ QCoDeS drivers for Thorlabs motion controllers and laser sources, through the Th
 | MFF10x filter flippers reporting `MFF101` or `MFF002` | `ThorlabsMFF10x` | `thorlabs_mff10x_dotnet.py` | `Thorlabs_MFF10x` |
 | KLS635, KLS1550 K-Cube laser sources | `ThorlabsKLSnnn` | `thorlabs_klsnnn_dotnet.py` | `Thorlabs_KLS1550` |
 
-The drivers they replace use the Kinesis C API or APT and stay in this folder for now.
+The drivers they replace use the Kinesis C API or APT and stay in this folder. Whether and when they're deprecated is for the maintainers of Qcodes_contrib_drivers to decide ([#262](https://github.com/QCoDeS/Qcodes_contrib_drivers/pull/262)).
 
 A driver accepts only the models in its `_known_models`, as the device reports itself in `GetDeviceInfo().Name`. The KLS driver knows only the simulator's `KLSnnn` so far, and refuses a real KLS635 or KLS1550 until the name it reports is known; other BSC20x and MFF10x models need the same check.
 
@@ -83,9 +83,10 @@ From the older C and APT drivers: see [MIGRATING.md](MIGRATING.md).
 
 ## How the drivers are built
 
-- **The classes mirror the Kinesis .NET interfaces.** Each module in `private/DotNetAPI/` is named after its .NET namespace without `Thorlabs.MotionControl.`, such as `GenericMotorCLI_AdvancedMotor.py` for `GenericMotorCLI.AdvancedMotor`, and its classes after the .NET classes they mirror. A driver combines the mixins for the interfaces its device's .NET class implements. `tests/Thorlabs/test_mirroring.py` checks this against the Kinesis assemblies; its lists name each deviation with the reason: `ADDITIONS` (classes Kinesis doesn't have), `DEVIATIONS` (bound members the mirrored type doesn't have), `RENAMES` (parameters not named after their member) and `READ_FROM` (members read from another .NET type).
+- **The classes mirror the Kinesis .NET interfaces.** Each module in `private/DotNetAPI/` is named after its .NET namespace without `Thorlabs.MotionControl.`, such as `GenericMotorCLI_AdvancedMotor.py` for `GenericMotorCLI.AdvancedMotor`, and its classes after the .NET classes they mirror. QCoDeS' driver guide asks for lower-case module names; these private modules keep Kinesis' names so that they can be matched to its help. Open for discussion. A driver combines the mixins for the interfaces its device's .NET class implements. `tests/Thorlabs/test_mirroring.py` checks this against the Kinesis assemblies; its lists name each deviation with the reason: `ADDITIONS` (classes Kinesis doesn't have), `DEVIATIONS` (bound members the mirrored type doesn't have), `RENAMES` (parameters not named after their member) and `READ_FROM` (members read from another .NET type).
 - **A device or a channel.** A single-channel device is one instrument that holds the channel's interfaces itself. A device with channels, such as the BSC20x, is an instrument whose channels are `InstrumentChannel`s, each with its own .NET object (`GetChannel(n)`).
 - **Parameters bind .NET members by name** (`private/dotnet_integration.py`): `DotNetParameter` reads a .NET property or `Get…()` method on every access and writes it back, converting enums, `Decimal` and integers. A settings object such as `VelocityParameters` is a submodule that reads a fresh copy and writes it back with `Set…Params()`. Connecting checks that every bound member exists.
+- **A parameter added after connecting is declared in the class body,** with its value type and docstring, such as `position: DotNetParameter[float, Self]`: its limits or unit come from the device, so `_add_parameters()` creates it, while Sphinx and type checkers read the declaration. `Decimal` members are typed `float`, which they return by default; with `decimal_as_float=False` they return `Decimal`.
 - **The Kinesis .NET help** (Kinesis 1.14.60) is the reference for the bound member names. Where a binding doesn't show a fact, such as a unit, a comment cites the help.
 
 ## Adding a device

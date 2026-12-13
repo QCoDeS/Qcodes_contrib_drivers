@@ -3,7 +3,10 @@
 It uses the Thorlabs Kinesis .NET API.
 
 API reference: Thorlabs Kinesis .NET API help (Kinesis 1.14.60), class
-``TCubeStepper``; how the driver binds to it: ``private/DotNetAPI/README.md``.
+``TCubeStepper``.
+
+Requirements, usage and the choices the driver makes:
+https://github.com/QCoDeS/Qcodes_contrib_drivers/blob/main/src/qcodes_contrib_drivers/drivers/Thorlabs/private/DotNetAPI/README.md
 """
 
 from __future__ import annotations

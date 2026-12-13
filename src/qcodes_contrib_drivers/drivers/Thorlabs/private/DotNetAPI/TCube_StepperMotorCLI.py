@@ -12,9 +12,11 @@ class TCubeStepper(GenericAdvancedMotorCLI):
     .NET: ``TCubeStepper``.
     """
 
+    power_parameters: PowerParameters
+    """Phase powers at rest and while moving."""
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
-        self.power_parameters: PowerParameters = self.add_submodule(
+        self.power_parameters = self.add_submodule(
             "power_parameters", PowerParameters(self)
         )
-        """Phase powers at rest and while moving."""

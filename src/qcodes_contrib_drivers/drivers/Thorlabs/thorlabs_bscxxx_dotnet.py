@@ -3,8 +3,10 @@
 It uses the Thorlabs Kinesis .NET API.
 
 API reference: Thorlabs Kinesis .NET API help (Kinesis 1.14.60), classes
-``BenchtopStepperMotor`` and ``StepperMotorChannel``; how the driver binds to
-it: ``private/DotNetAPI/README.md``.
+``BenchtopStepperMotor`` and ``StepperMotorChannel``.
+
+Requirements, usage and the choices the driver makes:
+https://github.com/QCoDeS/Qcodes_contrib_drivers/blob/main/src/qcodes_contrib_drivers/drivers/Thorlabs/private/DotNetAPI/README.md
 """
 
 from __future__ import annotations
@@ -150,6 +152,9 @@ class ThorlabsBSCxxx(
     _kinesis_device_type = "70"
     _needs_startup_mode = True
 
+    channels: ChannelTuple[ThorlabsBSCxxxChannel]
+    """All channels, in order."""
+
     def __init__(
         self,
         name: str,
@@ -182,7 +187,4 @@ class ThorlabsBSCxxx(
             )
             self.add_submodule(f"channel{number}", channel)
             channels.append(channel)
-        self.channels: ChannelTuple[ThorlabsBSCxxxChannel] = self.add_submodule(
-            "channels", channels.to_channel_tuple()
-        )
-        """All channels, in order."""
+        self.channels = self.add_submodule("channels", channels.to_channel_tuple())

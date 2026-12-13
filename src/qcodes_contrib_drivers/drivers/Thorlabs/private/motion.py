@@ -41,6 +41,9 @@ class Motion(Future["int | None"]):
     :class:`MotionStopped`. Use ``done()``, ``result(timeout)``,
     ``add_done_callback()`` (runs on a .NET thread), or
     ``await asyncio.wrap_future(motion)``.
+
+    Args:
+        description: The motion as called, such as ``'move_to(5)'``, for messages.
     """
 
     def __init__(self, description: str) -> None:

@@ -21,7 +21,7 @@ import warnings
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, NotRequired, Self
 from xml.etree import ElementTree
 
 import qcodes
@@ -336,7 +336,7 @@ def warn_at_caller(message: str, category: type[Warning] = UserWarning) -> None:
 
 
 _open_devices: dict[tuple[bool, str], str] = {}
-"""The devices open in this process: (simulated, serial number) -> instrument."""
+"""The devices open in this process, (simulated, serial number) -> instrument."""
 _open_devices_lock = threading.Lock()
 
 
@@ -522,6 +522,13 @@ class ThorlabsKinesisDotNetInstrument(KinesisDotNetDevice, Instrument):
     """Kinesis device type of this driver's devices (the serial's first two digits),
     for :meth:`available_stages` before connecting."""
 
+    model: Parameter[str, Self]
+    """Model of the device."""
+    serial_number: Parameter[str, Self]
+    """Serial number of the device."""
+    firmware_version: Parameter[str, Self]
+    """Firmware version of the device."""
+
     @classmethod
     def available_stages(
         cls, kinesis_directory: str | None = None
@@ -532,6 +539,12 @@ class ThorlabsKinesisDotNetInstrument(KinesisDotNetDevice, Instrument):
         velocity and acceleration limits and, for steppers, phase powers. Kinesis
         loads any of them, whatever the controller's revision, so check that the
         entry fits the controller and the stage. Works without a device.
+
+        Args:
+            kinesis_directory: Kinesis' install directory; default: its standard one.
+
+        Returns:
+            One entry per stage name, each with the hardware revisions it's meant for.
 
         Raises:
             NotImplementedError: The driver doesn't name its device type.
@@ -626,17 +639,17 @@ class ThorlabsKinesisDotNetInstrument(KinesisDotNetDevice, Instrument):
     def _add_parameters(self) -> None:
         super()._add_parameters()
         info = self._device_info
-        self.model: Parameter = self.add_parameter(
+        self.model = self.add_parameter(
             "model",
             get_cmd=lambda: str(info.Name).strip(),
             docstring="Model of the device.",
         )
-        self.serial_number: Parameter = self.add_parameter(
+        self.serial_number = self.add_parameter(
             "serial_number",
             get_cmd=lambda: self._serial_number,
             docstring="Serial number of the device.",
         )
-        self.firmware_version: Parameter = self.add_parameter(
+        self.firmware_version = self.add_parameter(
             "firmware_version",
             get_cmd=lambda: str(info.FirmwareVersion),
             docstring="Firmware version of the device.",

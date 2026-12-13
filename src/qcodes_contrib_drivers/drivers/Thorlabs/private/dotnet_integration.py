@@ -57,7 +57,7 @@ from decimal import Decimal
 from typing import Any, ClassVar, cast
 
 from qcodes.extensions.parameters import ParameterMixin
-from qcodes.instrument import InstrumentModule
+from qcodes.instrument import InstrumentBase, InstrumentModule
 from qcodes.parameters import (
     DelegateParameter,
     Parameter,
@@ -502,11 +502,15 @@ class DotNetParameterMixin(ParameterMixin):
         return to_dotnet(value, self._dotnet_value_type)
 
 
-class DotNetParameter(DotNetParameterMixin, Parameter):
+class DotNetParameter[ValueT, InstrumentT: InstrumentBase | None](
+    DotNetParameterMixin, Parameter[ValueT, InstrumentT]
+):
     """A ``Parameter`` bound to a .NET member (see :class:`DotNetParameterMixin`)."""
 
 
-class DotNetParameterWithSetpoints(DotNetParameterMixin, ParameterWithSetpoints):
+class DotNetParameterWithSetpoints[ValueT, InstrumentT: InstrumentBase | None](
+    DotNetParameterMixin, ParameterWithSetpoints[ValueT, InstrumentT]
+):
     """A ``ParameterWithSetpoints`` bound to a .NET member."""
 
 

@@ -10,7 +10,7 @@ blocking by default; with ``block=False`` they return a ``Motion`` (see
 
 from __future__ import annotations
 
-from typing import SupportsIndex
+from typing import Any, Self, SupportsIndex, cast
 
 from qcodes.parameters import Parameter
 from qcodes.validators import Bool
@@ -31,10 +31,18 @@ class GenericSimpleMotorCLI(GenericMotorCLI):
     .NET: ``GenericSimpleMotorCLI``.
     """
 
+    position: DotNetParameter[int, Self]
+    """Position number (0 while moving, or -1 per the help); setting it moves there.
+
+    See ``move_to``.
+    """
+    wait_for_movement: Parameter[bool, Self]
+    """Whether setting position waits until the move is done."""
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
         limits = self.motor_position_limits
-        self.position: DotNetParameter = self.add_parameter(
+        self.position = self.add_parameter(
             "position",
             parameter_class=DotNetParameter,
             dotnet_property="Position",
@@ -46,11 +54,7 @@ class GenericSimpleMotorCLI(GenericMotorCLI):
             "blocks until the move is done unless wait_for_movement is False (see also "
             "move_to).",
         )
-        """Position number (0 while moving, or -1 per the help); setting it moves there.
-
-        See ``move_to``.
-        """
-        self.wait_for_movement: Parameter = self.add_parameter(
+        self.wait_for_movement = self.add_parameter(
             "wait_for_movement",
             parameter_class=Parameter,
             set_cmd=None,
@@ -58,7 +62,6 @@ class GenericSimpleMotorCLI(GenericMotorCLI):
             vals=Bool(),
             docstring="Whether setting position waits until the move is done.",
         )
-        """Whether setting position waits until the move is done."""
 
     def _set_position(self, position: SupportsIndex) -> None:
         self.move_to(position, block=self.wait_for_movement())
@@ -77,7 +80,7 @@ class GenericSimpleMotorCLI(GenericMotorCLI):
         Returns:
             The motion; done when the move has completed.
         """
-        self.position.validate(position)
+        self.position.validate(cast(Any, position))  # numpy integers too
         device = self.dotnet_handle
         set_position = dotnet_find_method(device.GetType(), "SetPosition", 2)
         dotnet_position = to_dotnet(
@@ -91,6 +94,15 @@ class GenericSimpleMotorCLI(GenericMotorCLI):
         )
 
     def home(self, block: bool = True, timeout: float | None = None) -> Motion:
-        """Home the motor; arguments as :meth:`move_to`."""
+        """Home the motor.
+
+        Args:
+            block: Wait until the motion is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many
+                seconds (the motion continues).
+
+        Returns:
+            The motion; done when homing has completed.
+        """
         device = self.dotnet_handle
         return self._start_motion("home()", device.Home, block, timeout)

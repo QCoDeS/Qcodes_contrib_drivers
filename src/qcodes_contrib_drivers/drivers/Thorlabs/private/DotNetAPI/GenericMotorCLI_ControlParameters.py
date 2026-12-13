@@ -21,7 +21,7 @@ limits Kinesis loaded from the stage.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
 
 from qcodes.validators import Ints
 
@@ -90,10 +90,10 @@ class VelocityParameters(_DotNetSettingsModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "velocity_parameters"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(parent, name, "GetVelocityParams", "SetVelocityParams")
         limits = self._limits
-        self.acceleration: DotNetParameter = self.add_parameter(
+        self.acceleration: DotNetParameter[float, Self] = self.add_parameter(
             "acceleration",
             parameter_class=DotNetParameter,
             dotnet_property="Acceleration",
@@ -102,7 +102,7 @@ class VelocityParameters(_DotNetSettingsModule):
             docstring="Acceleration of moves.",
         )
         """Acceleration of moves."""
-        self.max_velocity: DotNetParameter = self.add_parameter(
+        self.max_velocity: DotNetParameter[float, Self] = self.add_parameter(
             "max_velocity",
             parameter_class=DotNetParameter,
             dotnet_property="MaxVelocity",
@@ -111,7 +111,7 @@ class VelocityParameters(_DotNetSettingsModule):
             docstring="Velocity of moves (top of the velocity profile).",
         )
         """Velocity of moves (top of the velocity profile)."""
-        self.min_velocity: DotNetParameter = self.add_parameter(
+        self.min_velocity: DotNetParameter[float, Self] = self.add_parameter(
             "min_velocity",
             parameter_class=DotNetParameter,
             dotnet_property="MinVelocity",
@@ -133,9 +133,9 @@ class JogParameters(_DotNetSettingsModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "jog_parameters"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(parent, name, "GetJogParams", "SetJogParams")
-        self.jog_mode: DotNetParameter = self.add_parameter(
+        self.jog_mode: DotNetParameter[str, Self] = self.add_parameter(
             "jog_mode",
             parameter_class=DotNetParameter,
             dotnet_property="JogMode",
@@ -148,14 +148,14 @@ class JogParameters(_DotNetSettingsModule):
         )
         """'SingleStep' (one step_size per jog) or a continuous mode; 'Undefined'
         (read only) if the device has none set."""
-        self.stop_mode: DotNetParameter = self.add_parameter(
+        self.stop_mode: DotNetParameter[str, Self] = self.add_parameter(
             "stop_mode",
             parameter_class=DotNetParameter,
             dotnet_property="StopMode",
             docstring="How a jog stops: 'Immediate' or 'Profiled'.",
         )
-        """How a jog stops: 'Immediate' or 'Profiled'."""
-        self.step_size: DotNetParameter = self.add_parameter(
+        """How a jog stops, 'Immediate' or 'Profiled'."""
+        self.step_size: DotNetParameter[float, Self] = self.add_parameter(
             "step_size",
             parameter_class=DotNetParameter,
             dotnet_property="StepSize",
@@ -164,7 +164,7 @@ class JogParameters(_DotNetSettingsModule):
         )
         """Distance of a single-step jog."""
         limits = self._limits
-        self.max_velocity: DotNetParameter = self.add_parameter(
+        self.max_velocity: DotNetParameter[float, Self] = self.add_parameter(
             "max_velocity",
             parameter_class=DotNetParameter,
             dotnet_read_object=lambda: (
@@ -177,7 +177,7 @@ class JogParameters(_DotNetSettingsModule):
             docstring="Velocity of jogs (top of the velocity profile).",
         )
         """Velocity of jogs (top of the velocity profile)."""
-        self.acceleration: DotNetParameter = self.add_parameter(
+        self.acceleration: DotNetParameter[float, Self] = self.add_parameter(
             "acceleration",
             parameter_class=DotNetParameter,
             dotnet_read_object=lambda: (
@@ -214,24 +214,24 @@ class HomeParameters(_DotNetSettingsModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "home_parameters"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(parent, name, "GetHomingParams", "SetHomingParams")
         limits = self._limits
-        self.direction: DotNetParameter = self.add_parameter(
+        self.direction: DotNetParameter[str, Self] = self.add_parameter(
             "direction",
             parameter_class=DotNetParameter,
             dotnet_property="Direction",
             docstring="Direction to travel to find the home position.",
         )
         """Direction to travel to find the home position."""
-        self.limit_switch: DotNetParameter = self.add_parameter(
+        self.limit_switch: DotNetParameter[str, Self] = self.add_parameter(
             "limit_switch",
             parameter_class=DotNetParameter,
             dotnet_property="LimitSwitch",
             docstring="Limit switch used for homing.",
         )
         """Limit switch used for homing."""
-        self.offset_distance: DotNetParameter = self.add_parameter(
+        self.offset_distance: DotNetParameter[float, Self] = self.add_parameter(
             "offset_distance",
             parameter_class=DotNetParameter,
             dotnet_property="OffsetDistance",
@@ -239,7 +239,7 @@ class HomeParameters(_DotNetSettingsModule):
             docstring="Distance from the limit switch to the home position.",
         )
         """Distance from the limit switch to the home position."""
-        self.velocity: DotNetParameter = self.add_parameter(
+        self.velocity: DotNetParameter[float, Self] = self.add_parameter(
             "velocity",
             parameter_class=DotNetParameter,
             dotnet_property="Velocity",
@@ -260,31 +260,33 @@ class LimitSwitchParameters(_DotNetSettingsModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "limit_switch_parameters"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(parent, name, "GetLimitSwitchParams", "SetLimitSwitchParams")
         length_units = self._limits.length_units()
-        self.clockwise_hardware_limit: DotNetParameter = self.add_parameter(
+        self.clockwise_hardware_limit: DotNetParameter[str, Self] = self.add_parameter(
             "clockwise_hardware_limit",
             parameter_class=DotNetParameter,
             dotnet_property="ClockwiseHardwareLimit",
             docstring="Action of the clockwise hardware limit switch.",
         )
         """Action of the clockwise hardware limit switch."""
-        self.anticlockwise_hardware_limit: DotNetParameter = self.add_parameter(
-            "anticlockwise_hardware_limit",
-            parameter_class=DotNetParameter,
-            dotnet_property="AnticlockwiseHardwareLimit",
-            docstring="Action of the anticlockwise hardware limit switch.",
+        self.anticlockwise_hardware_limit: DotNetParameter[str, Self] = (
+            self.add_parameter(
+                "anticlockwise_hardware_limit",
+                parameter_class=DotNetParameter,
+                dotnet_property="AnticlockwiseHardwareLimit",
+                docstring="Action of the anticlockwise hardware limit switch.",
+            )
         )
         """Action of the anticlockwise hardware limit switch."""
-        self.soft_limit_modes: DotNetParameter = self.add_parameter(
+        self.soft_limit_modes: DotNetParameter[str, Self] = self.add_parameter(
             "soft_limit_modes",
             parameter_class=DotNetParameter,
             dotnet_property="SoftLimitModes",
             docstring="Action of the software limits.",
         )
         """Action of the software limits."""
-        self.clockwise_position: DotNetParameter = self.add_parameter(
+        self.clockwise_position: DotNetParameter[float, Self] = self.add_parameter(
             "clockwise_position",
             parameter_class=DotNetParameter,
             dotnet_property="ClockwisePosition",
@@ -292,7 +294,7 @@ class LimitSwitchParameters(_DotNetSettingsModule):
             docstring="Clockwise software limit.",
         )
         """Clockwise software limit."""
-        self.anticlockwise_position: DotNetParameter = self.add_parameter(
+        self.anticlockwise_position: DotNetParameter[float, Self] = self.add_parameter(
             "anticlockwise_position",
             parameter_class=DotNetParameter,
             dotnet_property="AnticlockwisePosition",
@@ -316,9 +318,9 @@ class PowerParameters(_DotNetSettingsModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "power_parameters"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(parent, name, "GetPowerParams", "SetPowerParams")
-        self.rest_percentage: DotNetParameter = self.add_parameter(
+        self.rest_percentage: DotNetParameter[int, Self] = self.add_parameter(
             "rest_percentage",
             parameter_class=DotNetParameter,
             dotnet_property="RestPercentage",
@@ -328,7 +330,7 @@ class PowerParameters(_DotNetSettingsModule):
             "power. It heats a motor that stands still.",
         )
         """Phase power at rest, in percent of full power."""
-        self.move_percentage: DotNetParameter = self.add_parameter(
+        self.move_percentage: DotNetParameter[int, Self] = self.add_parameter(
             "move_percentage",
             parameter_class=DotNetParameter,
             dotnet_property="MovePercentage",

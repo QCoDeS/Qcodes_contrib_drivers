@@ -14,7 +14,7 @@ import contextlib
 import time
 from collections.abc import Callable
 from decimal import ROUND_CEILING, Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self, cast
 
 from qcodes.parameters import Parameter
 from qcodes.validators import Bool
@@ -237,34 +237,34 @@ class AdvancedMotorLimits(DotNetObjectModule):
     def __init__(
         self, parent: GenericAdvancedMotorCLI, name: str = "advanced_motor_limits"
     ) -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(
             parent,
             name,
             dotnet_read_object=lambda: parent.dotnet_handle.AdvancedMotorLimits,
         )
-        self.length_units: DotNetParameter = self.add_parameter(
+        self.length_units: DotNetParameter[str, Self] = self.add_parameter(
             "length_units",
             parameter_class=DotNetParameter,
             dotnet_property="LengthUnits",
             docstring="Unit of positions and distances.",
         )
         """Unit of positions and distances."""
-        self.velocity_units: DotNetParameter = self.add_parameter(
+        self.velocity_units: DotNetParameter[str, Self] = self.add_parameter(
             "velocity_units",
             parameter_class=DotNetParameter,
             dotnet_property="VelocityUnits",
             docstring="Unit of velocities.",
         )
         """Unit of velocities."""
-        self.acceleration_units: DotNetParameter = self.add_parameter(
+        self.acceleration_units: DotNetParameter[str, Self] = self.add_parameter(
             "acceleration_units",
             parameter_class=DotNetParameter,
             dotnet_property="AccelerationUnits",
             docstring="Unit of accelerations.",
         )
         """Unit of accelerations."""
-        self.length_minimum: DotNetParameter = self.add_parameter(
+        self.length_minimum: DotNetParameter[float, Self] = self.add_parameter(
             "length_minimum",
             parameter_class=DotNetParameter,
             dotnet_property="LengthMinimum",
@@ -272,7 +272,7 @@ class AdvancedMotorLimits(DotNetObjectModule):
             docstring="Minimum position.",
         )
         """Minimum position."""
-        self.length_maximum: DotNetParameter = self.add_parameter(
+        self.length_maximum: DotNetParameter[float, Self] = self.add_parameter(
             "length_maximum",
             parameter_class=DotNetParameter,
             dotnet_property="LengthMaximum",
@@ -280,7 +280,7 @@ class AdvancedMotorLimits(DotNetObjectModule):
             docstring="Maximum position.",
         )
         """Maximum position."""
-        self.velocity_maximum: DotNetParameter = self.add_parameter(
+        self.velocity_maximum: DotNetParameter[float | None, Self] = self.add_parameter(
             "velocity_maximum",
             parameter_class=DotNetParameter,
             dotnet_property="VelocityMaximum",
@@ -292,16 +292,18 @@ class AdvancedMotorLimits(DotNetObjectModule):
             "(KinesisDeviceLimitsWarning).",
         )
         """Maximum velocity; the device's current one when Kinesis didn't load it."""
-        self.acceleration_maximum: DotNetParameter = self.add_parameter(
-            "acceleration_maximum",
-            parameter_class=DotNetParameter,
-            dotnet_property="AccelerationMaximum",
-            unit=self.acceleration_units(),
-            get_parser=parent._device_settings_parser("Acceleration"),
-            docstring="Maximum acceleration. When Kinesis didn't load the stage's "
-            "limits (always with 'UseDeviceSettings', at times with the stored "
-            "stage), the device's current acceleration, or None without a stage "
-            "(KinesisDeviceLimitsWarning).",
+        self.acceleration_maximum: DotNetParameter[float | None, Self] = (
+            self.add_parameter(
+                "acceleration_maximum",
+                parameter_class=DotNetParameter,
+                dotnet_property="AccelerationMaximum",
+                unit=self.acceleration_units(),
+                get_parser=parent._device_settings_parser("Acceleration"),
+                docstring="Maximum acceleration. When Kinesis didn't load the stage's "
+                "limits (always with 'UseDeviceSettings', at times with the stored "
+                "stage), the device's current acceleration, or None without a stage "
+                "(KinesisDeviceLimitsWarning).",
+            )
         )
         """Maximum acceleration; the device's own when Kinesis didn't load it."""
 
@@ -316,7 +318,7 @@ class MotorStatus(DotNetObjectModule):
     """
 
     def __init__(self, parent: GenericAdvancedMotorCLI, name: str = "status") -> None:
-        """A submodule of ``parent``; arguments as in the class docstring."""
+        """The submodule ``name`` of ``parent``."""
         super().__init__(
             parent, name, dotnet_read_object=lambda: parent.dotnet_handle.Status
         )
@@ -325,7 +327,7 @@ class MotorStatus(DotNetObjectModule):
             is not None
         ):
             # .NET help: KCubeDCStatus.MotorCurrent ("the motor current in mA")
-            self.motor_current: DotNetParameter = self.add_parameter(
+            self.motor_current: DotNetParameter[int, Self] = self.add_parameter(
                 "motor_current",
                 parameter_class=DotNetParameter,
                 dotnet_property="MotorCurrent",
@@ -347,9 +349,34 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
     _dotnet_interface = "IGenericAdvancedMotor"
     _needs_startup_mode = True
     _integrated_stage_name: ClassVar[str | None] = None
-    """For devices with a built-in stage (e.g. the K10CR1): the Kinesis stage
-    name used when Kinesis has no stage configured."""
+    """The Kinesis stage name of a device with a built-in stage, such as the K10CR1,
+    used when Kinesis has no stage configured."""
     _stage: str = "Default"
+    """The stage loaded when connecting; 'Default' if none."""
+
+    advanced_motor_limits: AdvancedMotorLimits
+    """Travel and dynamic limits of the stage, and its units."""
+    velocity_parameters: VelocityParameters
+    """Velocity profile of moves."""
+    jog_parameters: JogParameters
+    """Jog settings."""
+    home_parameters: HomeParameters
+    """Homing settings."""
+    limit_switch_parameters: LimitSwitchParameters
+    """Limit switch settings."""
+    status: MotorStatus
+    """Values of the status object; its flags are in ``status_bits``."""
+    position: DotNetParameter[float, Self]
+    """Position of the stage; setting it moves there (see ``move_to``)."""
+    wait_for_movement: Parameter[bool, Self]
+    """Whether setting position waits until the move is done."""
+    backlash: DotNetParameter[float, Self]
+    """Backlash distance."""
+    needs_homing: DotNetParameter[bool, Self]
+    """Whether the stage must be homed before moves."""
+    can_home: DotNetParameter[bool, Self]
+    """Whether the stage can be homed."""
+    actuator_name: Parameter[str, Self]
     """The stage loaded when connecting; 'Default' if none."""
 
     def _device_settings_parser(
@@ -386,31 +413,23 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
 
     def _add_parameters(self) -> None:
         super()._add_parameters()
-        self.advanced_motor_limits: AdvancedMotorLimits = self.add_submodule(
+        self.advanced_motor_limits = self.add_submodule(
             "advanced_motor_limits", AdvancedMotorLimits(self)
         )
-        """Travel and dynamic limits of the stage, and its units."""
-        self.velocity_parameters: VelocityParameters = self.add_submodule(
+        self.velocity_parameters = self.add_submodule(
             "velocity_parameters", VelocityParameters(self)
         )
-        """Velocity profile of moves."""
-        self.jog_parameters: JogParameters = self.add_submodule(
-            "jog_parameters", JogParameters(self)
-        )
-        """Jog settings."""
-        self.home_parameters: HomeParameters = self.add_submodule(
+        self.jog_parameters = self.add_submodule("jog_parameters", JogParameters(self))
+        self.home_parameters = self.add_submodule(
             "home_parameters", HomeParameters(self)
         )
-        """Homing settings."""
-        self.limit_switch_parameters: LimitSwitchParameters = self.add_submodule(
+        self.limit_switch_parameters = self.add_submodule(
             "limit_switch_parameters", LimitSwitchParameters(self)
         )
-        """Limit switch settings."""
-        self.status: MotorStatus = self.add_submodule("status", MotorStatus(self))
-        """Values of the status object (flags: ``status_bits``)."""
+        self.status = self.add_submodule("status", MotorStatus(self))
         length_units = self.advanced_motor_limits.length_units()
 
-        self.position: DotNetParameter = self.add_parameter(
+        self.position = self.add_parameter(
             "position",
             parameter_class=DotNetParameter,
             dotnet_property="Position",
@@ -422,8 +441,7 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
             "until the move is done unless wait_for_movement is False (see also "
             "move_to).",
         )
-        """Position of the stage; setting it moves there (see ``move_to``)."""
-        self.wait_for_movement: Parameter = self.add_parameter(
+        self.wait_for_movement = self.add_parameter(
             "wait_for_movement",
             parameter_class=Parameter,
             set_cmd=None,
@@ -431,8 +449,7 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
             vals=Bool(),
             docstring="Whether setting position waits until the move is done.",
         )
-        """Whether setting position waits until the move is done."""
-        self.backlash: DotNetParameter = self.add_parameter(
+        self.backlash = self.add_parameter(
             "backlash",
             parameter_class=DotNetParameter,
             dotnet_getter="GetBacklash",
@@ -440,22 +457,19 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
             unit=length_units,
             docstring="Backlash distance.",
         )
-        """Backlash distance."""
-        self.needs_homing: DotNetParameter = self.add_parameter(
+        self.needs_homing = self.add_parameter(
             "needs_homing",
             parameter_class=DotNetParameter,
             dotnet_property="NeedsHoming",
             docstring="Whether the stage must be homed before moves.",
         )
-        """Whether the stage must be homed before moves."""
-        self.can_home: DotNetParameter = self.add_parameter(
+        self.can_home = self.add_parameter(
             "can_home",
             parameter_class=DotNetParameter,
             dotnet_property="CanHome",
             docstring="Whether the stage can be homed.",
         )
-        """Whether the stage can be homed."""
-        self.actuator_name: Parameter = self.add_parameter(
+        self.actuator_name = self.add_parameter(
             "actuator_name",
             get_cmd=lambda: self._stage,
             set_cmd=False,
@@ -463,7 +477,6 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
             "'Default' if none (positions in a generic scaling). It scales every "
             "position, so snapshots record it.",
         )
-        """The stage loaded when connecting; 'Default' if none."""
 
     def _configure_stage(self, serial_number: str, actuator_name: str | None) -> None:
         """Load the stage configuration as ``startup_settings_mode`` says.
@@ -683,7 +696,7 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
         Raises:
             AxisNotHomedError: The stage must be homed first.
         """
-        self.position.validate(position)
+        self.position.validate(cast(Any, position))  # a Decimal too
         self._check_homed()
         if isinstance(self.position.vals, RotationalStageValidator):
             position = wrap_degrees(position)
@@ -698,7 +711,20 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
     def move_by(
         self, distance: float, block: bool = True, timeout: float | None = None
     ) -> Motion:
-        """Move by ``distance`` (negative: reverse); arguments as :meth:`move_to`."""
+        """Move by ``distance``.
+
+        Args:
+            distance: Distance (in ``position.unit``); negative moves in reverse.
+            block: Wait until the move is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many
+                seconds (the move continues; ``stop()`` ends it).
+
+        Returns:
+            The motion; done when the move has completed.
+
+        Raises:
+            AxisNotHomedError: The stage must be homed first.
+        """
         self._check_homed()
         device = self.dotnet_handle
         if distance == 0:
@@ -716,7 +742,16 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
         )
 
     def home(self, block: bool = True, timeout: float | None = None) -> Motion:
-        """Home the stage; arguments as :meth:`move_to`."""
+        """Home the stage.
+
+        Args:
+            block: Wait until the motion is done.
+            timeout: With ``block``: raise ``TimeoutError`` after this many
+                seconds (the motion continues; ``stop()`` ends it).
+
+        Returns:
+            The motion; done when homing has completed.
+        """
         device = self.dotnet_handle
         return self._start_motion("home()", device.Home, block, timeout)
 
@@ -726,10 +761,20 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
         block: bool = True,
         timeout: float | None = None,
     ) -> Motion:
-        """Jog in ``direction`` ('forward' or 'reverse') with ``jog_parameters``.
+        """Jog with the settings in ``jog_parameters``.
 
-        Blocks only in 'SingleStep' jog mode; continuous jogs run until
-        ``stop()``.
+        Args:
+            direction: 'forward' or 'reverse'.
+            block: Wait until the jog is done; only in 'SingleStep' jog mode, since
+                continuous jogs run until ``stop()``.
+            timeout: When blocking: raise ``TimeoutError`` after this many seconds
+                (the jog continues; ``stop()`` ends it).
+
+        Returns:
+            The motion; done when the jog has completed.
+
+        Raises:
+            ValueError: ``direction`` is neither 'forward' nor 'reverse'.
         """
         device = self.dotnet_handle
         dotnet_direction = self._motor_direction(direction)
@@ -742,12 +787,19 @@ class GenericAdvancedMotorCLI(GenericMotorCLI):
         )
 
     def move_continuous(self, direction: str = "forward") -> Motion:
-        """Move continuously in ``direction`` until ``stop()`` (or a limit).
+        """Move continuously until ``stop()`` (or a limit).
 
-        ``direction`` is 'forward' or 'reverse'. The returned motion fails with
-        ``MotionStopped`` when stopped, and completes with None once the motor
-        has stopped by itself for ``_idle_limit_s``, as at a limit: Kinesis has no
-        callback for it.
+        Args:
+            direction: 'forward' or 'reverse'.
+
+        Returns:
+            The motion. It fails with ``MotionStopped`` when stopped, and completes
+            with None once the motor has stopped by itself for ``_idle_limit_s``, as
+            at a limit: Kinesis has no callback for it.
+
+        Raises:
+            AxisNotHomedError: The stage must be homed first.
+            ValueError: ``direction`` is neither 'forward' nor 'reverse'.
         """
         self._check_homed()
         device = self.dotnet_handle

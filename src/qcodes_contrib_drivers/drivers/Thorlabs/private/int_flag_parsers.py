@@ -1,6 +1,6 @@
-"""Copy of ``HP/private/int_flag_parsers.py``: change all copies together.
+"""Helper with a copy in each vendor folder that uses it.
 
-They're kept in sync by hand until the helper moves to qcodes core.
+The copies are changed together until the helper moves to qcodes core.
 
 Map bit-field registers to lists of bit names.
 

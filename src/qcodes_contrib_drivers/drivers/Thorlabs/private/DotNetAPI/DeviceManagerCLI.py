@@ -8,7 +8,7 @@ They are mixed into a ``ThorlabsKinesisDotNetInstrument`` or a
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Self
 
 from ..dotnet_integration import DotNetParameter
 from .kinesis_dotnet import KinesisDotNetDevice
@@ -26,16 +26,18 @@ class IGenericCoreDeviceCLI(KinesisDotNetDevice):
 
     _dotnet_interface = "IGenericCoreDeviceCLI"
 
+    device_busy: DotNetParameter[bool, Self]
+    """Whether the device is busy."""
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
-        self.device_busy: DotNetParameter = self.add_parameter(
+        self.device_busy = self.add_parameter(
             "device_busy",
             parameter_class=DotNetParameter,
             dotnet_property="IsDeviceBusy",
             max_val_age=0,
             docstring="Whether the device is busy.",
         )
-        """Whether the device is busy."""
 
 
 class IGenericRackDevice(KinesisDotNetDevice):
@@ -46,15 +48,17 @@ class IGenericRackDevice(KinesisDotNetDevice):
 
     _dotnet_interface = "IGenericRackDevice"
 
+    channel_count: DotNetParameter[int, Self]
+    """Number of channels of the device."""
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
-        self.channel_count: DotNetParameter = self.add_parameter(
+        self.channel_count = self.add_parameter(
             "channel_count",
             parameter_class=DotNetParameter,
             dotnet_property="ChannelCount",
             docstring="Number of channels of the device.",
         )
-        """Number of channels of the device."""
 
 
 class IGenericDeviceCLI(KinesisDotNetDevice):
@@ -117,17 +121,22 @@ class ILockableDeviceCLI(KinesisDotNetDevice):
 
     _dotnet_interface = "ILockableDeviceCLI"
 
+    front_panel_locked: DotNetParameter[bool, Self]
+    """Whether the device ignores its front-panel controls.
+
+    Exists only if the device supports it.
+    """
+
     def _add_parameters(self) -> None:
         super()._add_parameters()
         if self.dotnet_handle.CanDeviceLockFrontPanel():
-            self.front_panel_locked: DotNetParameter = self.add_parameter(
+            self.front_panel_locked = self.add_parameter(
                 "front_panel_locked",
                 parameter_class=DotNetParameter,
                 dotnet_getter="GetFrontPanelLocked",
                 dotnet_setter="SetFrontPanelLock",
                 docstring="Whether the device ignores its front-panel controls.",
             )
-            """Whether the device ignores its front-panel controls."""
 
 
 class IDeviceScanning(KinesisDotNetDevice):
