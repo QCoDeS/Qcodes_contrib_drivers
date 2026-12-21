@@ -1112,8 +1112,8 @@ class AndorIDus4xx(Instrument):
         else:
             cycle_time = settings['acquisition_timings'].accumulation_cycle_time
 
-        timeout_ms = max(_ACQUISITION_TIMEOUT_FACTOR * cycle_time,
-                         _MINIMUM_ACQUISITION_TIMEOUT) * 1e3
+        timeout_ms = int(max(_ACQUISITION_TIMEOUT_FACTOR * cycle_time,
+                             _MINIMUM_ACQUISITION_TIMEOUT) * 1e3)
 
         number_frames = settings['acquired_frames']
         number_accumulations = settings['acquired_accumulations']
