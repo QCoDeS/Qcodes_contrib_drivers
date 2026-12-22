@@ -333,6 +333,22 @@ def test_turning_on_a_math_channel_delays_the_next_digitize(dho, monkeypatch):
     assert settling() == [pytest.approx(dho.channel_settling, abs=0.1)]
 
 
+def test_fft_has_the_unit_of_the_instrument_from_connect_on(monkeypatch):
+    ask_raw = RigolDHO900.ask_raw
+    replies = {":MATH2:FFT:UNIT?": "VRMS", ":MATH3:FFT:UNIT?": "OTHER"}
+    monkeypatch.setattr(
+        RigolDHO900,
+        "ask_raw",
+        lambda self, cmd: replies.get(cmd) or ask_raw(self, cmd),
+    )
+    scope = RigolDHO900("dho_unit", ADDRESS, pyvisa_sim_file=SIM)
+    try:
+        # an unknown unit does not prevent the connect
+        assert [m.fft.unit for m in scope.maths] == ["dBV", "V", "dBV", "dBV"]
+    finally:
+        scope.close()
+
+
 def test_a_change_of_the_fft_unit_waits_only_while_the_math_channel_is_on(
     dho, monkeypatch
 ):

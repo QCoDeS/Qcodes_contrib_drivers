@@ -1286,8 +1286,12 @@ class RigolDHO900Math(InstrumentChannel["RigolDHO900"]):
             snapshot_value=False,
         )
         """The spectrum on the display, in dBV or V rms (fft_unit; the unit of this
-        parameter follows it at each read). Raises RuntimeError when the math channel
-        is off or its operator is not FFT, and when its source channel is off."""
+        parameter is set at connect and follows fft_unit at each read and set). Raises
+        RuntimeError when the math channel is off or its operator is not FFT, and when
+        its source channel is off."""
+        # the instrument keeps its unit over a connect, and a dataset registers the
+        # unit of fft before the first read
+        self._get_unit()
 
     @property
     def source_name(self) -> str:
