@@ -122,8 +122,8 @@ class QSwitch(Instrument):
             name (str): Name for instrument
             address (str): Address identification string, either a visa identification address (for USB or TCP/IP (fw<=1.3)) or IP address (for UDP (fw>=2.0))
         """
-        super().__init__(name, **kwargs)
         self._check_instrument_name(name)
+        super().__init__(name, **kwargs)
         if address.count(":") == 0:  # UDP connection for fw 2.0 and above
             self._udp_mode = True
             self._max_udp_writes = 5
