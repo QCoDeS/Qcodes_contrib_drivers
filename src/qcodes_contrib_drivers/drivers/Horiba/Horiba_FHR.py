@@ -39,7 +39,7 @@ class Dispatcher:
                     7: 'errAbort',
                     0xFFFFFFFF: 'errForce32bit'}
 
-    def __init__(self, cli, handle):
+    def __init__(self, cli: FHRClient, handle: int) -> None:
         self.cli = cli
         self.handle = handle
         self.config: dict[str, str]

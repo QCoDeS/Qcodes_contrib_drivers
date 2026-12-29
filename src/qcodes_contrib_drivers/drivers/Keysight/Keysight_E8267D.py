@@ -1,7 +1,9 @@
+from typing import Unpack
+
 import numpy as np
 
 from qcodes import validators as vals
-from qcodes.instrument import VisaInstrument
+from qcodes.instrument import VisaInstrument, VisaInstrumentKWArgs
 from qcodes.parameters import Parameter, create_on_off_val_mapping
 from qcodes.validators import Numbers
 
@@ -53,7 +55,9 @@ class Keysight_E8267D(VisaInstrument):
     the ones most commonly used.
     """
 
-    def __init__(self, name, address, **kwargs):
+    def __init__(
+        self, name: str, address: str, **kwargs: Unpack[VisaInstrumentKWArgs]
+    ) -> None:
         super().__init__(name, address, **kwargs)
 
         # Frequency parameters
@@ -281,20 +285,20 @@ class Keysight_E8267D(VisaInstrument):
 
         self.connect_message()
 
-    def on(self):
+    def on(self) -> None:
         """Turn the RF output on."""
         self.output_rf("on")
 
-    def off(self):
+    def off(self) -> None:
         """Turn the RF output off."""
         self.output_rf("off")
 
     @staticmethod
-    def deg_to_rad(angle_deg):
+    def deg_to_rad(angle_deg: float | str) -> float:
         """Convert degrees to radians."""
         return np.deg2rad(float(angle_deg))
 
     @staticmethod
-    def rad_to_deg(angle_rad):
+    def rad_to_deg(angle_rad: float | str) -> float:
         """Convert radians to degrees."""
         return np.rad2deg(float(angle_rad))

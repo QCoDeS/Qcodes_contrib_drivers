@@ -70,7 +70,7 @@ def cached_api_object(__func: Callable[..., Any] | None = None,
             self.required_parameters = [] if required_parameters is None else required_parameters
             self.cache_name = f"__{func.__qualname__}_cached"
 
-        def __get__(self, instance, owner=None):
+        def __get__(self, instance: Any, owner: type | None = None) -> Any:
             if instance is None:
                 return self
 
@@ -79,12 +79,13 @@ def cached_api_object(__func: Callable[..., Any] | None = None,
             not_initialized = set()
             for param_name in self.required_parameters:
                 param: ParameterBase = getattr(instance, param_name)
-                try:
-                    param.vals.validate(param.cache.get())
-                except AttributeError:
+                if param.vals is None:
                     # No validator, cannot do anything
                     warnings.warn("All required parameters should have a validator.",
                                   RuntimeWarning, stacklevel=2)
+                    continue
+                try:
+                    param.vals.validate(param.cache.get())
                 except Exception:
                     not_initialized.add(param_name)
             if any(not_initialized):
