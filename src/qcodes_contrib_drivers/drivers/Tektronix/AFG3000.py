@@ -149,7 +149,7 @@ class AFG3000(VisaInstrument):
                     label=f'Source {src} {mod_type} source',
                     get_cmd=f'SOURce{src}:{mod_type}:SOURce?',
                     get_parser=str,
-                    set_cmd=f'SOURce{src}:{mod_type}:SOURce? {{}}',
+                    set_cmd=f'SOURce{src}:{mod_type}:SOURce {{}}',
                     vals=vals.Enum('INTernal', 'INT', 'EXTernal', 'EXT')
                 )
                 self.add_parameter(

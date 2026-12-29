@@ -42,7 +42,7 @@ class Thorlab_PM100D(VisaInstrument):
             'averaging',
             label='Averaging rate',
             get_cmd='AVER?',
-            set_cmd='AVER',
+            set_cmd='AVER {}',
             vals=vals.Numbers(),
             instrument=self
         )
