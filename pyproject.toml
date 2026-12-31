@@ -63,7 +63,7 @@ test = [
 docs = [
     # Sphinx 9 resolves builtins such as `type` in annotations to attributes of the
     # same name (sphinx-doc/sphinx#14223)
-    "sphinx>=8.1.3,<9",
+    "sphinx>=8.1.3,<10",
     "furo>=2024.8.6",
     "nbsphinx>=0.8.9",
     "PyVisa-sim>=0.6.0",
