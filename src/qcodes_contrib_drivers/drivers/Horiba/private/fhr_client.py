@@ -4,7 +4,7 @@ import ctypes
 import os
 import pathlib
 from pathlib import Path
-from typing import Any, Tuple
+from typing import Any, Tuple, overload
 
 from qcodes.utils import DelayedKeyboardInterrupt
 
@@ -35,13 +35,24 @@ class FHRClient(Client64):
         """Delete spectrometer handle h_spe."""
         return self.request32('DeleteSpe', h_spe)
 
+    @overload
+    def SpeCommand(
+            self, h_spe: int, a_dsp: str, a_fun: str, aPar: ctypes.c_int
+    ) -> Tuple[int, int]: ...
+
+    @overload
+    def SpeCommand(
+            self, h_spe: int, a_dsp: str, a_fun: str, aPar: None = None
+    ) -> Tuple[int, None]: ...
+
     def SpeCommand(
             self, h_spe: int, a_dsp: str, a_fun: str,
-            aPar: ctypes._SimpleCData | None = None
+            aPar: ctypes.c_int | None = None
     ) -> Tuple[int, int | None]:
         """Send command (execute a function) named "a_fun" for the
         function dispatcher named "a_dsp" for the spectrometer handled
-        "h_spe". "a_par" is a pointer to the function parameters."""
+        "h_spe". "a_par" is a pointer to the function parameters; its
+        value after the call is returned alongside the error code."""
         return self.request32('SpeCommand', h_spe, a_dsp, a_fun, aPar)
 
     def SpeCommandSetup(self, h_spe: int, a_dsp: str,

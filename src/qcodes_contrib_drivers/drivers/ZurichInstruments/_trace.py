@@ -91,6 +91,7 @@ class TraceParameter(MultiParameter):
             points=self._points, demodulator=int(demod),
             components=components, timeout_s=self._timeout,
         )
+        axis: np.ndarray
         if sweep_parameter is None:
             if grid_mode is not None and (
                 isinstance(grid_mode, bool)
@@ -169,8 +170,10 @@ class TraceParameter(MultiParameter):
                 0.0 if averaging_time is None else averaging_time,
                 "averaging_time", minimum=0,
             )
-            grid = np.geomspace if self._spacing == "log" else np.linspace
-            axis = grid(self._start, self._stop, self._points)
+            if self._spacing == "log":
+                axis = np.geomspace(self._start, self._stop, self._points)
+            else:
+                axis = np.linspace(self._start, self._stop, self._points)
             axis_suffix = sweep_parameter.name
             axis_label, axis_unit = sweep_parameter.label, sweep_parameter.unit
             settings.update(

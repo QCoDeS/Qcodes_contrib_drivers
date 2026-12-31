@@ -90,8 +90,11 @@ ignore_errors = true
 # these are packages that we import
 # but either don't have stubs or we
 # dont have them installed.
+# _decsvisa is a git submodule without a py.typed marker
+# that may not be checked out.
 [[tool.mypy.overrides]]
 module = [
+    "qcodes_contrib_drivers.drivers.QuantumDesign._decsvisa.*",
     "cffi",
     "keysightSD1",
     "nidaqmx.*",

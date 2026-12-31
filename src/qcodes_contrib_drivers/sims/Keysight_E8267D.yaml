@@ -1,0 +1,38 @@
+# SIMULATED INSTRUMENT FOR Keysight E8267D
+spec: "1.0"
+devices:
+  Keysight_E8267D:
+    eom:
+      GPIB INSTR:
+        q: "\r\n"
+        r: ""
+    error: ERROR
+    dialogues:
+      - q: "*IDN?"
+        r: "Agilent Technologies, E8267D, SIM0000000, C.06.10"
+    properties:
+      frequency:
+        default: 1000000000
+        getter:
+          q: "FREQ:CW?"
+          r: "{}"
+        setter:
+          q: "FREQ:CW {}"
+      phase:
+        default: 0
+        getter:
+          q: "PHASE?"
+          r: "{}"
+        setter:
+          q: "PHASE {}"
+      output_rf:
+        default: 0
+        getter:
+          q: ":OUTP?"
+          r: "{}"
+        setter:
+          q: "OUTP {}"
+
+resources:
+  GPIB::1::INSTR:
+    device: Keysight_E8267D
